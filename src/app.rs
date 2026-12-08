@@ -316,6 +316,32 @@ impl App {
         self.dispatch(Action::OpenLibrary);
     }
 
+    /// One step up the view stack, saving a draft on the way out.
+    ///
+    /// Back means "one step up", not "shut the app". Closing is what Back does
+    /// at the top of the stack, and what the invoke key does anywhere.
+    fn back_one_level(&mut self) {
+        match self.view {
+            View::Settings => self.view = self.prev_view,
+            View::Library => self.view = View::Chooser,
+            View::Editor => {
+                // Persist, but stay open: we are stepping up a level, not
+                // shutting down. A failed save must not throw the text away:
+                // stay in the editor with the error showing.
+                self.save_quiet(false);
+                if self.storage_error.is_some() && self.dirty() {
+                    return;
+                }
+                self.view = self.ed_return;
+                self.ed_id = None;
+                self.ed_text.clear();
+                self.ed_original.clear();
+                self.prompt = None;
+            }
+            View::Chooser => self.hide(),
+        }
+    }
+
     /// Called every frame by the GUI layer.
     pub fn pump(&mut self) {
         let mut toggle = false;
@@ -575,29 +601,15 @@ impl App {
             Action::OpenNote(id) => self.open_note(&id),
             // Back closes the overlay rather than navigating a menu. There is
             // no menu: Back is "I'm done here".
-            Action::Back => match self.view {
-                View::Settings => self.view = self.prev_view,
-                View::Library => self.view = View::Chooser,
-                // Back means "one step up", not "shut the app". Closing is
-                // what Back does at the top of the stack, and what the invoke
-                // key does anywhere.
-                View::Editor => {
-                    // Persist, but stay open: we are stepping up a level,
-                    // not shutting down.
-                    self.save_quiet(false);
-                    // A failed save must not throw the text away: stay in
-                    // the editor with the error showing.
-                    if self.storage_error.is_some() && self.dirty() {
-                        return;
-                    }
-                    self.view = self.ed_return;
-                    self.ed_id = None;
-                    self.ed_text.clear();
-                    self.ed_original.clear();
-                    self.prompt = None;
+            Action::Back => {
+                // A confirmation is a question with two answers, so Back
+                // answers the nearest one instead of walking the view stack
+                // while it is still on screen.
+                if self.confirm_delete.take().is_some() {
+                    return;
                 }
-                View::Chooser => self.hide(),
-            },
+                self.back_one_level()
+            }
             Action::Save { close } => self.save(close),
             Action::Cancel => {
                 if self.dirty() {
@@ -977,6 +989,25 @@ mod tests {
         assert_eq!(a.order.len(), 1, "confirming must not delete yet");
         a.dispatch(Action::ConfirmDeleteAccepted(id));
         assert!(a.order.is_empty());
+    }
+
+    #[test]
+    fn back_answers_the_confirmation_before_it_navigates() {
+        let d = tempfile::tempdir().unwrap();
+        let mut a = test_app(d.path());
+        a.new_draft();
+        a.ed_text = "keep me".into();
+        a.save(false);
+        let id = a.order[0].clone();
+        a.dispatch(Action::OpenLibrary);
+        a.dispatch(Action::ConfirmDelete(id.clone()));
+        a.dispatch(Action::Back);
+        assert!(
+            a.confirm_delete.is_none(),
+            "Escape has to close the question that is actually on screen"
+        );
+        assert_eq!(a.view, View::Library, "and must not also leave the list");
+        assert_eq!(a.order.len(), 1, "nothing was deleted");
     }
 
     #[test]
