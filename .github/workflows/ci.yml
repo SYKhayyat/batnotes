@@ -9,10 +9,11 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev libxdo-dev
+      - run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev libxdo-dev xvfb
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo build --locked
-      - run: cargo test --locked
+      # D20: the window test needs a display, and GTK wants one thread.
+      - run: xvfb-run --auto-servernum cargo test --locked -- --test-threads=1
 
   macos:
     runs-on: macos-latest

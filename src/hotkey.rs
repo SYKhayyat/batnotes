@@ -244,6 +244,23 @@ pub struct Service {
     pub status: Status,
 }
 
+#[cfg(test)]
+impl Service {
+    /// A service that will never fire: tests have no compositor to grab a key
+    /// from, and must not try.
+    pub fn for_test() -> Service {
+        let (_tx, rx) = mpsc::channel();
+        Service {
+            rx,
+            status: Status {
+                backend: Backend::None,
+                trigger_confirmed: false,
+                detail: String::new(),
+            },
+        }
+    }
+}
+
 struct Probe {
     tx: Sender<()>,
 }
@@ -256,7 +273,7 @@ impl Probe {
     }
 }
 
-pub fn start(invoke: HotkeySpec, notes: HotkeySpec, use_portal: bool) -> Service {
+pub fn start(invoke: HotkeySpec, use_portal: bool) -> Service {
     let (tx, rx) = mpsc::channel::<()>();
 
     // The portal is opt-in and sticky-fail. On KDE Plasma 6 a CreateSession
@@ -281,8 +298,8 @@ pub fn start(invoke: HotkeySpec, notes: HotkeySpec, use_portal: bool) -> Service
     // the same as the daemon having read it, and claiming otherwise is the bug
     // that started all of this.
     #[cfg(not(target_os = "linux"))]
-    let _ = (use_portal, &notes);
-    let status = match install_desktop_shortcut(&invoke, &notes) {
+    let _ = use_portal;
+    let status = match install_desktop_shortcut(&invoke) {
         Ok(()) => {
             let live = kde_component_registered();
             Status {
@@ -606,7 +623,10 @@ fn spawn_x11(tx: Sender<()>, invoke: &HotkeySpec) -> Option<Status> {
         detail: if cfg!(target_os = "linux") {
             "XGrabKey — only fires while an X11 client has focus".into()
         } else {
-            "system hotkey".into()
+            // D16: both compile and pass the suite in CI, and neither has ever
+            // been launched. Saying so stops a Mac user concluding the app is
+            // broken when it is only untested.
+            "system hotkey — unverified for now: this build has never been launched on this platform".into()
         },
     })
 }
@@ -732,34 +752,42 @@ fn kde_component_registered() -> bool {
     let Ok(iface) = <zbus_names::InterfaceName>::try_from("org.freedesktop.DBus.Introspectable") else {
         return false;
     };
-    for component in [KDESKTOP_UUID, "b4a7notes000000000000000000000002"] {
-        let path = format!("/component/{component}");
-        let Ok(proxy) = zbus::blocking::Proxy::new(
-            &conn,
-            "org.kde.kglobalaccel",
-            path.as_str(),
-            iface.clone(),
-        ) else {
-            return false;
-        };
-        let r: zbus::Result<String> = proxy.call("Introspect", &());
-        if r.is_err() {
-            return false;
-        }
-    }
-    true
+    let path = format!("/component/{KDESKTOP_UUID}");
+    let Ok(proxy) = zbus::blocking::Proxy::new(
+        &conn,
+        "org.kde.kglobalaccel",
+        path.as_str(),
+        iface.clone(),
+    ) else {
+        return false;
+    };
+    let r: zbus::Result<String> = proxy.call("Introspect", &());
+    r.is_ok()
+}
+
+/// Is this a desktop whose shortcuts actually come from `kglobalshortcutsrc`?
+///
+/// Writing the file anywhere else produces a shortcut that looks installed and
+/// never fires, so the button that writes it is only offered here (D14).
+#[cfg(target_os = "linux")]
+pub fn writes_kde_shortcuts() -> bool {
+    let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+    desktop
+        .split(':')
+        .any(|d| d.eq_ignore_ascii_case("KDE") || d.eq_ignore_ascii_case("plasma"))
 }
 const KDESKTOP_NAMESPACE: &str = "b4a7notes";
 const KDESKTOP_UUID: &str = "b4a7notes000000000000000000000001";
 
-/// Register `batnotes --show` as a desktop-level global shortcut.
+/// Write the desktop entry and, where the desktop can take it, the shortcut.
 ///
-/// On Plasma this is the `[services][<desktop file>]` block that KGlobalAccel
-/// reads; the shortcut is then owned by the compositor, which is the only
-/// approach guaranteed to receive keys on Wayland regardless of which toolkit
-/// the focused client uses.
+/// The entry is written everywhere: it is what makes the app visible in the
+/// menu, so it can be launched without knowing the command (D18). The shortcut
+/// itself is Plasma's `[services]` block, so it is only claimed on Plasma —
+/// everywhere else the honest answer is "bind `batnotes --show` yourself"
+/// (D14).
 #[cfg(target_os = "linux")]
-pub fn install_desktop_shortcut(spec: &HotkeySpec, notes: &HotkeySpec) -> Result<()> {
+pub fn install_desktop_shortcut(spec: &HotkeySpec) -> Result<()> {
     let exe = std::env::current_exe()?;
     let capture = format!("{} --show", exe.display());
 
@@ -770,24 +798,11 @@ pub fn install_desktop_shortcut(spec: &HotkeySpec, notes: &HotkeySpec) -> Result
     std::fs::write(
         apps.join(DESKTOP_FILE),
         format!(
-            "[Desktop Entry]\nType=Application\nName=Batnotes\nComment=Capture a note\nExec={capture}\nIcon=accessories-text-editor\nTerminal=false\nNoDisplay=true\nStartupNotify=false\nX-GNOME-Autostart-enabled=true\n"
+            "[Desktop Entry]\nType=Application\nName=Batnotes\nComment=Capture a note\nExec={capture}\nIcon=batnotes\nTerminal=false\nNoDisplay=false\nStartupNotify=false\nCategories=Utility;TextEditor;\n"
         ),
     )?;
 
-    let autostart = dirs::config_dir()
-        .ok_or_else(|| anyhow!("no XDG config dir"))?
-        .join("autostart");
-    std::fs::create_dir_all(&autostart)?;
-    std::fs::write(
-        autostart.join(DESKTOP_FILE),
-        format!(
-            "[Desktop Entry]\nType=Application\nName=Batnotes\nExec={}\nTerminal=false\nX-GNOME-Autostart-enabled=true\n",
-            exe.display()
-        ),
-    )?;
-
-    install_kde_shortcut(spec, notes)?;
-    Ok(())
+    install_kde_shortcut(spec)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -796,19 +811,23 @@ fn kde_component_registered() -> bool {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn install_desktop_shortcut(_spec: &HotkeySpec, _notes: &HotkeySpec) -> Result<()> {
+pub fn install_desktop_shortcut(_spec: &HotkeySpec) -> Result<()> {
     Err(anyhow!("desktop shortcuts are only written on Linux; the native hotkey is used instead"))
 }
 
 #[cfg(target_os = "linux")]
-fn install_kde_shortcut(spec: &HotkeySpec, notes: &HotkeySpec) -> Result<()> {
+fn install_kde_shortcut(spec: &HotkeySpec) -> Result<()> {
+    if !writes_kde_shortcuts() {
+        return Err(anyhow!(
+            "this desktop does not read kglobalshortcutsrc; bind `batnotes --show` in your keyboard settings"
+        ));
+    }
     let path = dirs::config_dir()
         .ok_or_else(|| anyhow!("no XDG config dir"))?
         .join("kglobalshortcutsrc");
     let existing = std::fs::read_to_string(&path).unwrap_or_default();
     let exe = std::env::current_exe()?;
     let capture = format!("{} --show", exe.display());
-    let library = format!("{} --show-notes", exe.display());
 
     // Drop any previous batnotes service blocks so remapping is idempotent.
     let mut out: Vec<String> = Vec::new();
@@ -829,28 +848,14 @@ fn install_kde_shortcut(spec: &HotkeySpec, notes: &HotkeySpec) -> Result<()> {
         out.pop();
     }
 
-    // Two shortcuts: capture and review. The whole design assumes you can get
-    // straight to a blank note, and straight to the list, without navigating.
-    for (uuid, name, accel, cmd) in [
-        (
-            KDESKTOP_UUID,
-            "Batnotes capture",
-            spec.to_kde_accelerator(),
-            capture.as_str(),
-        ),
-        (
-            "b4a7notes000000000000000000000002",
-            "Batnotes notes",
-            notes.to_kde_accelerator(),
-            library.as_str(),
-        ),
-    ] {
-        out.push(format!("[services][{uuid}]"));
-        out.push(format!("Name={name}"));
-        out.push(format!("Exec={cmd}"));
-        out.push(format!("_launch={accel}"));
-        out.push(String::new());
-    }
+    // One shortcut: showing the overlay (D9). Two registrations are twice the
+    // chance one silently fails, and a second key can be bound to
+    // `batnotes --show-notes` by hand by anyone who wants it.
+    out.push(format!("[services][{KDESKTOP_UUID}]"));
+    out.push("Name=Batnotes".to_string());
+    out.push(format!("Exec={capture}"));
+    out.push(format!("_launch={}", spec.to_kde_accelerator()));
+    out.push(String::new());
 
     std::fs::write(&path, out.join("\n"))?;
     Ok(())

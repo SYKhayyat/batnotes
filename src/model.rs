@@ -1,6 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
-use std::time::SystemTime;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -41,9 +40,12 @@ impl Direction {
 }
 
 /// A note as it exists on disk: one `.txt` file plus one `.dir` sidecar.
+///
+/// `path` is the identity. It is unique across every folder the library reads,
+/// and a rename is then a plain `fs::rename` on one file rather than a change
+/// of identity that every other structure has to be told about.
 #[derive(Debug, Clone)]
 pub struct Note {
-    pub id: String,
     pub path: PathBuf,
     pub direction: Direction,
     pub modified_at: std::time::SystemTime,
@@ -54,6 +56,30 @@ impl Note {
     pub fn read(&self) -> std::io::Result<String> {
         std::fs::read_to_string(&self.path)
     }
+
+    /// The key this note is stored under everywhere above this layer. Absolute
+    /// paths are unambiguous across folders, which file stems are not.
+    pub fn id(&self) -> String {
+        path_id(&self.path)
+    }
+
+    /// The filename without `.txt`: what a person calls this note.
+    pub fn name(&self) -> String {
+        note_name(&self.path)
+    }
+}
+
+/// The library-wide key for one file.
+pub fn path_id(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+/// `grocery-list.txt` -> `grocery-list`, including notes made before names
+/// were readable (their stems were hex).
+pub fn note_name(path: &Path) -> String {
+    path.file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default()
 }
 
 /// Which way a note reads, decided by its first strongly-directional character.
@@ -90,13 +116,16 @@ pub fn title_of(content: &str) -> String {
         .collect()
 }
 
-/// Title -> filename. Mirrors the behaviour of both prototypes: lowercase,
-/// hyphenated, stripped of characters that are unsafe on any target filesystem.
-pub fn filename_of(content: &str) -> String {
-    let t = title_of(content).to_lowercase();
+/// A name a person typed -> a file stem that is safe on every target
+/// filesystem: lowercase, hyphenated, nothing a shell or Windows path would
+/// object to.
+///
+/// `is_alphanumeric` is true for Hebrew letters, so a Hebrew title keeps its
+/// letters instead of collapsing into underscores (SRS 5.3).
+pub fn slug(text: &str) -> String {
     let mut out = String::new();
     let mut last_dash = true;
-    for c in t.chars() {
+    for c in text.to_lowercase().chars() {
         if c.is_alphanumeric() {
             out.push(c);
             last_dash = false;
@@ -106,13 +135,16 @@ pub fn filename_of(content: &str) -> String {
                 last_dash = true;
             }
         }
-        // everything else is dropped rather than replaced, so Hebrew and
-        // punctuation do not turn into runs of underscores.
+        // Everything else is dropped rather than replaced, so punctuation and
+        // Hebrew quote marks do not turn into runs of dashes.
     }
     while out.ends_with('-') {
         out.pop();
     }
-    out.truncate(48);
+    // Truncation is by character, not byte: Hebrew letters are two bytes each
+    // and cutting mid-character panics.
+    let out: String = out.chars().take(48).collect();
+    let out = out.trim_end_matches('-').to_string();
     if out.is_empty() {
         "untitled".to_string()
     } else {
@@ -120,23 +152,25 @@ pub fn filename_of(content: &str) -> String {
     }
 }
 
+/// The file stem a note with this body should get.
+pub fn slug_of_content(content: &str) -> String {
+    if content.trim().is_empty() {
+        // An empty draft is called `untitled`, not `untitled-note`: the second
+        // is a sentence, and a file name should not read like one.
+        return "untitled".to_string();
+    }
+    slug(&title_of(content))
+}
+
+/// Title -> filename, for the export path.
+pub fn filename_of(content: &str) -> String {
+    slug_of_content(content)
+}
+
 pub fn is_hebrew(s: &str) -> bool {
     s.chars().any(|c| ('\u{0590}'..='\u{05FF}').contains(&c))
 }
 
-/// Time-ordered, collision-resistant, and monotonic within a process so two
-/// notes saved in the same millisecond cannot collide.
-pub fn new_id() -> String {
-    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let ms = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    // Nanoseconds plus a process-wide counter: unique even when several notes
-    // are saved inside the same millisecond, which an 8-bit counter was not.
-    format!("{:x}-{:x}", ms, n)
-}
 
 #[cfg(test)]
 mod tests {
@@ -159,6 +193,38 @@ mod tests {
         assert_eq!(title_of("first\nsecond"), "first");
         assert_eq!(title_of("\n\n  spaced  \nrest"), "spaced");
         assert_eq!(title_of(""), "Untitled note");
+    }
+
+    #[test]
+    fn a_title_becomes_a_readable_name() {
+        assert_eq!(slug_of_content("Grocery list for Friday\n\n- bread"), "grocery-list-for-friday");
+        // Hebrew keeps its letters, because is_alphanumeric is true for them.
+        assert_eq!(slug_of_content("רשימת קניות לשבת"), "רשימת-קניות-לשבת");
+        // Punctuation is dropped, not turned into a run of dashes.
+        assert_eq!(slug("  Hello, world!!  "), "hello-world");
+        assert_eq!(slug("a/b\\c:d*e?f\"g<h>i|j"), "abcdefghij");
+        // A body with nothing nameable in it still gets a name.
+        assert_eq!(slug_of_content(""), "untitled");
+        assert_eq!(slug("---"), "untitled");
+    }
+
+    #[test]
+    fn a_very_long_name_is_cut_on_a_character_boundary() {
+        // 200 Hebrew letters: 400 bytes, so a byte-index truncation would panic.
+        let long: String = std::iter::repeat('א').take(200).collect();
+        let name = slug(&long);
+        assert_eq!(name.chars().count(), 48);
+        // Truncation must not leave a trailing dash.
+        let dashed = format!("{}-{}", "a".repeat(47), "b".repeat(20));
+        assert!(!slug(&dashed).ends_with('-'));
+    }
+
+    #[test]
+    fn ids_are_paths_so_two_folders_cannot_collide() {
+        let a = PathBuf::from("/home/x/notes/groceries.txt");
+        let b = PathBuf::from("/home/x/other/groceries.txt");
+        assert_ne!(path_id(&a), path_id(&b));
+        assert_eq!(note_name(&a), "groceries");
     }
 }
 

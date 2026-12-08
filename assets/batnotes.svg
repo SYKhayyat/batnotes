@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- batnotes, drawn in the app's own palette so the icon and the window look
+     like the same program. Colours are the light palette from config.rs:
+     accent #31573e, paper #fdfdf9, ink #2b3b30, clay #9a6a3c. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <rect x="4" y="4" width="120" height="120" rx="26" ry="26" fill="#31573e"/>
+  <rect x="24" y="20" width="80" height="88" rx="10" ry="10" fill="#fdfdf9"/>
+  <!-- the first line is the note's name: a little longer and in clay -->
+  <rect x="36" y="36" width="42" height="7" rx="3.5" fill="#9a6a3c"/>
+  <rect x="36" y="56" width="56" height="6" rx="3" fill="#2b3b30"/>
+  <rect x="36" y="72" width="48" height="6" rx="3" fill="#2b3b30"/>
+  <rect x="36" y="88" width="30" height="6" rx="3" fill="#2b3b30"/>
+</svg>

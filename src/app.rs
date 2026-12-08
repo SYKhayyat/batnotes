@@ -1,6 +1,6 @@
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -37,6 +37,14 @@ pub struct App {
     pub ed_id: Option<String>,
     pub ed_text: String,
     pub ed_original: String,
+    /// The note's name as the user is editing it. Meaningless while
+    /// `ed_name_detached` is false, when the name follows the title.
+    pub ed_name: String,
+    /// True once the name has been typed in by hand. From then on the name no
+    /// longer follows the title: a deliberate name is not to be overwritten by
+    /// an edit to the first line.
+    pub ed_name_detached: bool,
+    pub ed_name_original: String,
     pub ed_dir: Direction,
     pub ed_original_dir: Direction,
     pub ed_is_new: bool,
@@ -49,9 +57,6 @@ pub struct App {
     pub last_query: String,
 
     pub recording: Option<Command>,
-    /// Set while recording the second global key, which is a config field and
-    /// not one of the rebindable commands.
-    pub recording_global: bool,
     pub settings_tab: Tab,
     pub conflicts: HashSet<Command>,
     /// Set when a global trigger has been changed but the compositor is still
@@ -65,6 +70,9 @@ pub struct App {
     pub toast: Option<(String, Instant)>,
     pub config_warning: Option<String>,
     pub storage_error: Option<String>,
+    /// Whether the desktop will start batnotes at login. Read from the login
+    /// entry rather than stored, so it cannot disagree with the truth.
+    pub autostart: bool,
 
     /// When the text last changed, for autosave debouncing.
     pub last_edit: Option<Instant>,
@@ -96,18 +104,6 @@ impl Hint {
     }
 }
 
-/// The other half of the pair that shares one global key.
-///
-/// `Invoke` and `ToggleOverlay` are two names for the same action, so editing
-/// either has to edit both. Editing one and not the other leaves a binding in
-/// the settings list that nothing ever listens for.
-fn other_global(cmd: Command) -> Command {
-    match cmd {
-        Command::Invoke => Command::ToggleOverlay,
-        _ => Command::Invoke,
-    }
-}
-
 impl App {
     pub fn new() -> Result<App> {
         let config_path = crate::config::config_path();
@@ -119,9 +115,7 @@ impl App {
 
         let invoke = HotkeySpec::parse(&config.binding(Command::Invoke))
             .unwrap_or_else(|_| HotkeySpec::parse("Meta+Shift+Space").expect("literal"));
-        let notes_hotkey = HotkeySpec::parse(&config.notes_hotkey)
-            .unwrap_or_else(|_| HotkeySpec::parse("Meta+Shift+L").expect("literal"));
-        let hotkey = hotkey::start(invoke.clone(), notes_hotkey, config.use_portal);
+        let hotkey = hotkey::start(invoke.clone(), config.use_portal);
 
         let searcher = Searcher::new();
         searcher.rebuild(index.clone());
@@ -143,6 +137,9 @@ impl App {
             ed_id: None,
             ed_text: String::new(),
             ed_original: String::new(),
+            ed_name: String::new(),
+            ed_name_detached: false,
+            ed_name_original: String::new(),
             ed_dir: Direction::Rtl,
             ed_original_dir: Direction::Rtl,
             ed_is_new: true,
@@ -152,7 +149,6 @@ impl App {
             selected: 0,
             last_query: String::new(),
             recording: None,
-            recording_global: false,
             settings_tab: Tab::General,
             conflicts,
             trigger_restart_pending: false,
@@ -161,6 +157,7 @@ impl App {
             toast: None,
             config_warning: loaded.warning,
             storage_error: None,
+            autostart: crate::platform::autostart_enabled(),
             last_edit: None,
             touched: false,
             visible: false,
@@ -168,8 +165,25 @@ impl App {
         })
     }
 
+    /// Read every note in every folder the library currently shows.
     fn load_index(storage: &Storage) -> (Arc<Indexed>, Vec<String>, u64) {
-        let notes = storage.list_notes().unwrap_or_default();
+        let shown: Vec<&Path> = storage
+            .roots
+            .iter()
+            .filter(|r| r.shown)
+            .map(|r| r.path.as_path())
+            .collect();
+        let notes: Vec<Note> = storage
+            .list_notes()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|n| {
+                n.path
+                    .parent()
+                    .map(|p| shown.iter().any(|s| *s == p))
+                    .unwrap_or(false)
+            })
+            .collect();
         let ordered = storage.ordered(notes).unwrap_or_default();
         let bytes = ordered.iter().map(|n| n.size).sum();
         let docs: Vec<Doc> = ordered
@@ -177,12 +191,12 @@ impl App {
             .filter_map(|n| {
                 n.read()
                     .ok()
-                    .map(|c| Doc::new(n.id.clone(), n.path.clone(), c, n.direction))
+                    .map(|c| Doc::new(n.id(), n.path.clone(), c, n.direction))
             })
             .collect();
         (
             Arc::new(Indexed::build(docs)),
-            ordered.iter().map(|n| n.id.clone()).collect(),
+            ordered.iter().map(|n| n.id()).collect(),
             bytes,
         )
     }
@@ -197,8 +211,25 @@ impl App {
     }
 
     pub fn dirty(&self) -> bool {
-        self.ed_text != self.ed_original || self.ed_dir != self.ed_original_dir
+        self.ed_text != self.ed_original
+            || self.ed_dir != self.ed_original_dir
+            || (self.ed_name_detached && self.effective_name() != self.ed_name_original)
     }
+
+    /// The name this note will actually get on disk.
+    ///
+    /// It follows the title until the name is typed by hand, then stops
+    /// following it (D2).
+    pub fn effective_name(&self) -> String {
+        // A name the user cleared is not a name: fall back to the title rather
+        // than renaming the file to `untitled`.
+        if self.ed_name_detached && !self.ed_name.trim().is_empty() {
+            model::slug(&self.ed_name)
+        } else {
+            model::slug_of_content(&self.ed_text)
+        }
+    }
+
 
     pub fn hebrew_count(&self) -> usize {
         self.index
@@ -290,6 +321,9 @@ impl App {
         self.ed_id = None;
         self.ed_text.clear();
         self.ed_original.clear();
+        self.ed_name.clear();
+        self.ed_name_original.clear();
+        self.ed_name_detached = false;
         self.prompt = None;
         self.confirm_delete = None;
         self.recording = None;
@@ -336,6 +370,9 @@ impl App {
                 self.ed_id = None;
                 self.ed_text.clear();
                 self.ed_original.clear();
+                self.ed_name.clear();
+                self.ed_name_original.clear();
+                self.ed_name_detached = false;
                 self.prompt = None;
             }
             View::Chooser => self.hide(),
@@ -432,6 +469,11 @@ impl App {
         let Some(doc) = self.index.get(id) else { return };
         self.ed_text = doc.content.as_ref().clone();
         self.ed_original = self.ed_text.clone();
+        self.ed_name = doc.name.as_ref().clone();
+        self.ed_name_original = self.ed_name.clone();
+        // A note that already has a name keeps it: renaming it every time its
+        // first line is edited would rename the user's file behind their back.
+        self.ed_name_detached = true;
         self.ed_dir = doc.direction;
         self.ed_original_dir = doc.direction;
         self.ed_id = Some(id.to_string());
@@ -446,6 +488,9 @@ impl App {
     pub fn new_draft(&mut self) {
         self.ed_text.clear();
         self.ed_original.clear();
+        self.ed_name.clear();
+        self.ed_name_original.clear();
+        self.ed_name_detached = false;
         self.ed_dir = self.config.default_direction;
         self.ed_original_dir = self.ed_dir;
         self.ed_id = None;
@@ -480,33 +525,79 @@ impl App {
             return;
         }
 
-        let result = match self.ed_id.clone() {
-            // Filenames stay stable. Renaming a note as its first line is
-            // typed produces a burst of junk files during exactly the flow
-            // this app is built for, and the title is derived from content
-            // for display anyway.
-            Some(id) => self.storage.save(&id, &self.ed_text, self.ed_dir),
-            None => {
-                let id = model::new_id();
-                self.storage.save(&id, &self.ed_text, self.ed_dir)
+        let wanted = self.effective_name();
+        let previous = self.ed_id.clone();
+        let result = match previous.clone() {
+            Some(id) => {
+                let path = PathBuf::from(&id);
+                // The name is only touched when it actually asks to be: a note
+                // that is already called `groceries` and whose first line the
+                // user is still rewriting keeps its file.
+                let note = Note {
+                    path: path.clone(),
+                    direction: self.ed_dir,
+                    modified_at: std::time::SystemTime::UNIX_EPOCH,
+                    size: 0,
+                };
+                let target = if wanted == model::note_name(&path) {
+                    Ok(note)
+                } else {
+                    self.storage.rename(&note, &wanted)
+                };
+                target.and_then(|n| self.storage.save(&n.path, &self.ed_text, self.ed_dir))
             }
+            None => match self.storage.primary_root() {
+                Some(root) => {
+                    let root = root.to_path_buf();
+                    self.storage.create(&root, &wanted, &self.ed_text, self.ed_dir)
+                }
+                None => Err(anyhow::anyhow!("no notes folder is configured")),
+            },
         };
 
         match result {
             Ok(n) => {
+                let new_id = n.id();
                 self.ed_original = self.ed_text.clone();
                 self.ed_original_dir = self.ed_dir;
-                self.ed_id = Some(n.id.clone());
+                // The name the file actually got: the storage layer may have
+                // added `-2` because the name was taken, and the field has to
+                // say what happened.
+                self.ed_name = n.name();
+                self.ed_name_original = self.ed_name.clone();
+                self.ed_id = Some(new_id.clone());
                 self.ed_is_new = false;
-                if !self.order.contains(&n.id) {
-                    self.order.insert(0, n.id.clone());
-                    let _ = self.storage.write_order(&self.order);
+
+                match &previous {
+                    Some(old) if *old != new_id && self.order.contains(old) => {
+                        let i = self.order.iter().position(|x| x == old).unwrap();
+                        self.order[i] = new_id.clone();
+                    }
+                    _ if !self.order.contains(&new_id) => self.insert_in_its_folder(&new_id),
+                    _ => {}
                 }
+                let _ = self.storage.write_order(&self.order);
+
                 // Update the one note we just wrote; the rest of the index is
-                // still true.
-                let old_len = self.index.get(&n.id).map(|d| d.content.len() as u64).unwrap_or(0);
+                // still true. A rename also has to retire the old entry, or
+                // the list keeps a row for a file that no longer exists.
+                let old_len = previous
+                    .as_deref()
+                    .and_then(|id| self.index.get(id))
+                    .map(|d| d.content.len() as u64)
+                    .unwrap_or(0);
                 let mut index = (*self.index).clone();
-                index.upsert(Doc::new(n.id.clone(), n.path.clone(), self.ed_text.clone(), self.ed_dir));
+                if let Some(old) = previous.as_deref() {
+                    if old != new_id {
+                        index.remove(old);
+                    }
+                }
+                index.upsert(Doc::new(
+                    new_id,
+                    n.path.clone(),
+                    self.ed_text.clone(),
+                    self.ed_dir,
+                ));
                 self.total_bytes = self.total_bytes.saturating_sub(old_len) + self.ed_text.len() as u64;
                 self.index = Arc::new(index);
                 self.searcher.rebuild(self.index.clone());
@@ -518,6 +609,31 @@ impl App {
             }
             Err(e) => self.storage_error = Some(format!("Could not save: {e}")),
         }
+    }
+
+    /// Put a new note at the top of its own folder's block in the merged list,
+    /// so adding a note never reorders another folder's notes.
+    fn insert_in_its_folder(&mut self, id: &str) {
+        let root = Path::new(id).parent().map(Path::to_path_buf);
+        let rank = |p: &PathBuf| {
+            self.storage
+                .roots
+                .iter()
+                .position(|r| &r.path == p)
+                .unwrap_or(usize::MAX)
+        };
+        let mine = root.as_ref().map(rank).unwrap_or(usize::MAX);
+        let at = self
+            .order
+            .iter()
+            .position(|other| {
+                Path::new(other)
+                    .parent()
+                    .map(|p| rank(&p.to_path_buf()) > mine)
+                    .unwrap_or(false)
+            })
+            .unwrap_or(self.order.len());
+        self.order.insert(at, id.to_string());
     }
 
     pub fn delete_note(&mut self, id: &str) {
@@ -543,7 +659,6 @@ impl App {
 
     fn note_by_id(&self, id: &str) -> Option<Note> {
         self.index.get(id).map(|d| Note {
-            id: id.to_string(),
             path: d.path.clone(),
             direction: d.direction,
             modified_at: std::time::SystemTime::UNIX_EPOCH,
@@ -551,9 +666,25 @@ impl App {
         })
     }
 
+    /// Move a note up or down **within its own folder**. Order is per folder,
+    /// so moving a note past the edge of its block would have nothing to
+    /// record: the merged list is folders, in the order the folders are
+    /// configured (D6).
     pub fn move_note(&mut self, id: &str, delta: i32) {
         let Some(i) = self.order.iter().position(|x| x == id) else { return };
-        let j = (i as i32 + delta).clamp(0, self.order.len() as i32 - 1) as usize;
+        let root = Path::new(id).parent().map(Path::to_path_buf);
+        let same_folder = |other: &String| Path::new(other).parent().map(Path::to_path_buf) == root;
+        let lo = self.order[..i]
+            .iter()
+            .rposition(|x| !same_folder(x))
+            .map(|p| p + 1)
+            .unwrap_or(0);
+        let hi = self.order[i + 1..]
+            .iter()
+            .position(|x| !same_folder(x))
+            .map(|p| p + i)
+            .unwrap_or(self.order.len().saturating_sub(1));
+        let j = (i as i32 + delta).clamp(lo as i32, hi as i32) as usize;
         if i == j {
             return;
         }
@@ -578,18 +709,24 @@ impl App {
 
     pub fn dispatch(&mut self, a: Action) {
         match a {
-            Action::NewNote => self.new_draft(),
+            Action::NewNote => {
+                // Starting another note must not throw away the one in front of
+                // you: the key fires from the editor as well as the chooser.
+                if self.view == View::Editor && self.has_content() && self.dirty() {
+                    self.save_quiet(false);
+                }
+                self.new_draft();
+            }
+            // Leave the draft intact when going to the library. One command
+            // covers arriving from the chooser and leaving the editor (D22).
             Action::OpenLibrary => {
                 self.refresh();
-                self.query.clear();
-                self.last_query.clear();
-                self.recompute_rows();
+                if self.view == View::Chooser {
+                    self.query.clear();
+                    self.last_query.clear();
+                    self.recompute_rows();
+                }
                 self.ed_return = View::Library;
-                self.view = View::Library;
-            }
-            // Leave the draft intact when going to the library.
-            Action::ShowLibrary => {
-                self.refresh();
                 self.view = View::Library;
             }
             Action::OpenSettings => {
@@ -649,6 +786,13 @@ impl App {
                 }
             }
             Action::SelectTab(t) => self.settings_tab = t,
+            Action::SetName(name) => {
+                self.ed_name = name;
+                // Typing in the name field is what detaches it from the title,
+                // permanently (D2).
+                self.ed_name_detached = true;
+            }
+            Action::Rename => {}
             Action::SetDirection(d) => {
                 self.ed_dir = d;
             }
@@ -685,39 +829,52 @@ impl App {
                 });
             }
             Action::SetBinding(cmd, binding) => {
-                self.recording_global = false;
+                self.recording = None;
                 self.config.bindings.insert(cmd, binding.clone());
-                // Invoke and ToggleOverlay are two names for the same global
-                // action and deliberately share a key. Setting only one left
-                // the other showing a shortcut that nothing listens for.
-                if matches!(cmd, Command::Invoke | Command::ToggleOverlay) {
-                    self.config
-                        .bindings
-                        .insert(other_global(cmd), binding.clone());
+                // The global key is registered once, at startup: what the
+                // compositor holds is the old combination until the next run.
+                if cmd.can_be_global() {
                     self.trigger_restart_pending = true;
                 }
-                self.recording = None;
                 self.conflicts = self.config.binding_conflicts().into_iter().collect();
                 let _ = self.config.save(&self.config_path);
                 self.toast(format!("{} → {}", cmd.label(), crate::ui::pretty_key(&binding)));
             }
-            Action::SetNotesHotkey(binding) => {
-                self.recording = None;
-                self.recording_global = false;
-                if self.config.notes_hotkey != binding {
-                    self.config.notes_hotkey = binding.clone();
-                    self.trigger_restart_pending = true;
-                    let _ = self.config.save(&self.config_path);
-                    self.toast(format!("My notes → {}", crate::ui::pretty_key(&binding)));
-                }
-            }
             Action::ResetBindings => {
                 self.config.bindings = crate::config::default_bindings();
-                self.config.notes_hotkey = "Meta+Shift+L".to_string();
                 self.trigger_restart_pending = true;
                 self.recording = None;
                 self.conflicts = self.config.binding_conflicts().into_iter().collect();
                 let _ = self.config.save(&self.config_path);
+            }
+            Action::AddRoot(path) => {
+                if !self.config.roots.iter().any(|r| r.path == path) {
+                    self.config.roots.push(crate::config::Root::new(path));
+                    let _ = self.config.save(&self.config_path);
+                }
+                self.refresh();
+                self.toast("Folder added");
+            }
+            Action::RemoveRoot(path) => {
+                // Removing a folder forgets it. It never deletes a note, and
+                // saying so is the difference between a user trusting the
+                // button and not.
+                self.config.roots.retain(|r| r.path != path);
+                if self.config.roots.is_empty() {
+                    self.config.roots.push(crate::config::Root::new(
+                        crate::config::default_notes_dir(),
+                    ));
+                }
+                let _ = self.config.save(&self.config_path);
+                self.refresh();
+                self.toast("Folder removed · its files are untouched");
+            }
+            Action::ToggleRoot(path) => {
+                if let Some(r) = self.config.roots.iter_mut().find(|r| r.path == path) {
+                    r.shown = !r.shown;
+                }
+                let _ = self.config.save(&self.config_path);
+                self.refresh();
             }
             Action::ImportNotes => self.import_notes(),
             Action::ExportNote(id) => self.export_note(&id),
@@ -751,23 +908,23 @@ impl App {
                 _ => self.prompt = None,
             },
             Action::OpenNotesDir => {
-                let _ = std::process::Command::new("xdg-open")
-                    .arg(&self.config.notes_dir)
-                    .spawn();
-            }
-            Action::ApplyHotkey => {
-                let notes = HotkeySpec::parse(&self.config.notes_hotkey)
-                    .unwrap_or_else(|_| HotkeySpec::parse("Meta+Shift+L").expect("literal"));
-                match hotkey::install_desktop_shortcut(&self.hotkey_spec, &notes) {
-                    Ok(()) => self.toast(format!(
-                        "Shortcuts written · {} capture, {} notes",
-                        self.hotkey_spec.to_kde_accelerator(),
-                        notes.to_kde_accelerator()
-                    )),
-                    Err(e) => {
-                        self.storage_error = Some(format!("Could not install shortcut: {e}"))
-                    }
+                if let Some(root) = self.storage.primary_root() {
+                    let _ = std::process::Command::new("xdg-open").arg(root).spawn();
                 }
+            }
+            Action::ApplyHotkey => match hotkey::install_desktop_shortcut(&self.hotkey_spec) {
+                Ok(()) => self.toast(format!(
+                    "Desktop shortcut written · {}",
+                    self.hotkey_spec.to_kde_accelerator()
+                )),
+                Err(e) => self.storage_error = Some(format!("Could not install shortcut: {e}")),
+            },
+            Action::SetAutostart(v) => match crate::platform::set_autostart(v) {
+                Ok(()) => {
+                    self.autostart = crate::platform::autostart_enabled();
+                    self.toast(if v { "Starts at login" } else { "No longer starts at login" });
+                }
+                Err(e) => self.storage_error = Some(format!("Could not change login start: {e}")),
             },
             Action::SetKeepAbove(v) => {
                 self.config.keep_above = v;
@@ -786,10 +943,10 @@ impl App {
     }
 
     fn import_notes(&mut self) {
-        let Some(parent) = self.storage.notes_dir.parent().map(|p| p.to_path_buf()) else {
+        let Some(root) = self.storage.primary_root().map(Path::to_path_buf) else {
             return;
         };
-        let dir = parent.join("inbox");
+        let dir = root.parent().map(|p| p.join("inbox")).unwrap_or_else(|| root.join("inbox"));
         let _ = std::fs::create_dir_all(&dir);
         let mut n = 0;
         if let Ok(rd) = std::fs::read_dir(&dir) {
@@ -829,11 +986,16 @@ impl App {
             View::Editor => {
                 // Ctrl+S saves without closing; the button is save *and* close.
                 v.push(Hint::key(Command::Save, "save, stay here"));
+                // Renaming has no button — the name field is the affordance, and
+                // this is how you get to it without the mouse (D12).
+                v.push(Hint::key(Command::Rename, "rename"));
             }
             View::Library => {
                 v.push(Hint::key(Command::FocusSearch, "search"));
                 v.push(Hint::plain("Enter", "open"));
                 v.push(Hint::plain("↑ ↓", "move selection"));
+                // No button in the list does this, so the hint bar says it.
+                v.push(Hint::key(Command::TogglePreviewLines, "more lines"));
             }
             View::Settings => {}
         }
@@ -842,36 +1004,33 @@ impl App {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn test_app(dir: &std::path::Path) -> App {
-        let mut cfg = Config::default();
-        cfg.notes_dir = dir.join("notes");
-        let storage = Storage::new(&cfg);
+impl App {
+    /// An App that reads no user config and starts no global hotkey, for tests
+    /// that need real state without a desktop.
+    pub fn for_test(config: Config, config_path: PathBuf) -> App {
+        let storage = Storage::new(&config);
         let (index, order, bytes) = App::load_index(&storage);
+        let searcher = Searcher::new();
+        searcher.rebuild(index.clone());
+        let conflicts = config.binding_conflicts().into_iter().collect();
         App {
-            config: cfg,
-            config_path: dir.join("config.toml"),
+            config,
+            config_path,
             storage,
             total_bytes: bytes,
-            hotkey: hotkey::Service {
-                rx: std::sync::mpsc::channel().1,
-                status: hotkey::Status {
-                    backend: hotkey::Backend::None,
-                    trigger_confirmed: false,
-                    detail: String::new(),
-                },
-            },
-            hotkey_spec: HotkeySpec::parse("Meta+Shift+Space").unwrap(),
+            hotkey: hotkey::Service::for_test(),
+            hotkey_spec: HotkeySpec::parse("Meta+Shift+Space").expect("literal"),
             index,
             order,
-            searcher: Searcher::new(),
+            searcher,
             view: View::Chooser,
             prev_view: View::Chooser,
             ed_id: None,
             ed_text: String::new(),
             ed_original: String::new(),
+            ed_name: String::new(),
+            ed_name_detached: false,
+            ed_name_original: String::new(),
             ed_dir: Direction::Rtl,
             ed_original_dir: Direction::Rtl,
             ed_is_new: true,
@@ -881,20 +1040,31 @@ mod tests {
             selected: 0,
             last_query: String::new(),
             recording: None,
-            recording_global: false,
             settings_tab: Tab::General,
-            conflicts: HashSet::new(),
+            conflicts,
             trigger_restart_pending: false,
             prompt: None,
             confirm_delete: None,
             toast: None,
             config_warning: None,
             storage_error: None,
+            autostart: false,
             last_edit: None,
             touched: false,
             visible: false,
             closing: false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_app(dir: &std::path::Path) -> App {
+        let mut cfg = Config::default();
+        cfg.roots = vec![crate::config::Root::new(dir.join("notes"))];
+        App::for_test(cfg, dir.join("config.toml"))
     }
 
     #[test]
@@ -1102,9 +1272,15 @@ mod tests {
         a.autosave();
 
         assert_eq!(a.order.len(), 1, "autosave must not create a note per pause");
-        assert_eq!(a.order[0], first);
-        // The file is renamed as the first line changes, so assert on whatever
-        // single .txt exists rather than on a remembered path.
+        // The name follows the title while it is still attached (D2), so the
+        // file is renamed as the first line grows: one file, one new name, and
+        // the same entry in the order.
+        assert_eq!(
+            Some(&a.order[0]),
+            a.ed_id.as_ref(),
+            "the one note kept its place; only its file name changed"
+        );
+        assert_ne!(first, a.order[0], "and the file really was renamed");
         let files: Vec<_> = std::fs::read_dir(d.path().join("notes"))
             .unwrap()
             .flatten()
@@ -1112,6 +1288,11 @@ mod tests {
             .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("txt"))
             .collect();
         assert_eq!(files.len(), 1, "one note file, no churn");
+        assert_eq!(
+            files[0].file_name().unwrap().to_string_lossy(),
+            "one-two.txt",
+            "the file followed the title"
+        );
         assert_eq!(std::fs::read_to_string(&files[0]).unwrap(), "one two");
     }
 
@@ -1207,15 +1388,16 @@ mod tests {
     }
 
     #[test]
-    fn rebinding_the_invoke_key_rebinds_its_other_name_too() {
+    fn rebinding_the_invoke_key_still_conflicts_with_another_command() {
         let d = tempfile::tempdir().unwrap();
         let mut a = test_app(d.path());
         a.dispatch(Action::SetBinding(Command::Invoke, "Ctrl+Alt+N".into()));
-        // Invoke and ToggleOverlay are two names for one global action. Leaving
-        // the other showing the old key meant the settings screen advertised a
-        // shortcut nothing was listening for.
-        assert_eq!(a.config.binding(Command::ToggleOverlay), "Ctrl+Alt+N");
-        assert!(a.conflicts.is_empty(), "the pair is exempt from conflict checks");
+        assert_eq!(a.config.binding(Command::Invoke), "Ctrl+Alt+N");
+        assert!(a.conflicts.is_empty(), "nothing else uses that key");
+        // One command per key now, so the global key is not exempt from the
+        // conflict check any more: sharing it is a real collision.
+        a.dispatch(Action::SetBinding(Command::Save, "Ctrl+Alt+N".into()));
+        assert!(a.conflicts.contains(&Command::Invoke) || a.conflicts.contains(&Command::Save));
     }
 
     #[test]
@@ -1236,12 +1418,11 @@ mod tests {
     }
 
     #[test]
-    fn the_second_global_key_is_saved_and_reported() {
+    fn recording_a_key_ends_recording_and_is_persisted() {
         let d = tempfile::tempdir().unwrap();
         let mut a = test_app(d.path());
-        a.dispatch(Action::SetNotesHotkey("Ctrl+Alt+L".into()));
-        assert_eq!(a.config.notes_hotkey, "Ctrl+Alt+L");
-        assert!(a.trigger_restart_pending);
+        a.dispatch(Action::SetBinding(Command::FocusSearch, "Ctrl+Alt+L".into()));
+        assert_eq!(a.config.binding(Command::FocusSearch), "Ctrl+Alt+L");
         assert!(a.recording.is_none(), "recording ends when the key is set");
     }
 
@@ -1250,10 +1431,9 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let mut a = test_app(d.path());
         a.dispatch(Action::SetBinding(Command::Save, "Ctrl+Alt+Q".into()));
-        a.dispatch(Action::SetNotesHotkey("Ctrl+Alt+L".into()));
         a.dispatch(Action::ResetBindings);
         assert_eq!(a.config.binding(Command::Save), "Ctrl+S");
-        assert_eq!(a.config.notes_hotkey, "Meta+Shift+L");
+        assert_eq!(a.config.binding(Command::NewNote), "Alt+A");
     }
 
     #[test]

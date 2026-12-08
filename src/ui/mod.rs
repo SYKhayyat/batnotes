@@ -23,9 +23,8 @@ pub enum View {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
     NewNote,
+    /// The chooser's and the editor's one way into the list.
     OpenLibrary,
-    /// Editor → library, leaving the draft intact.
-    ShowLibrary,
     OpenSettings,
     OpenNote(String),
     Back,
@@ -43,19 +42,28 @@ pub enum Action {
     SetQuery(String),
     /// Put the caret in the library's search box.
     FocusSearch,
+    /// Put the caret in the editor's name field.
+    Rename,
+    /// The name field changed, so the name no longer follows the title.
+    SetName(String),
     SetDirection(crate::model::Direction),
     SetDefaultDirection(crate::model::Direction),
     SetTheme(crate::config::Theme),
     SetKeepAbove(bool),
+    SetAutostart(bool),
     DeleteFocused,
     SetPreviewLines(usize),
     SetFocusLoss(crate::config::FocusLoss),
     SetFsync(bool),
     SetUsePortal(bool),
     SetBinding(Command, String),
-    /// The second global key, which is a config field rather than a command.
-    SetNotesHotkey(String),
     ResetBindings,
+    /// Add a folder to the library.
+    AddRoot(std::path::PathBuf),
+    /// Forget a folder. Never deletes a note.
+    RemoveRoot(std::path::PathBuf),
+    /// Include or exclude a folder in the list.
+    ToggleRoot(std::path::PathBuf),
     ImportNotes,
     ExportNote(String),
     RebuildIndex,

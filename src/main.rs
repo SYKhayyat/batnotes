@@ -42,6 +42,16 @@ fn main() -> Result<()> {
     let ui = gtk::build(state, window);
     UI.with(|slot| *slot.borrow_mut() = Some(ui.clone()));
 
+    // `batnotes --show` on a cold start has to open the overlay itself: the
+    // request normally travels over the single-instance socket, and there is
+    // no other instance to ask.
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--show-notes") {
+        ui.first_launch(hotkey::ShowRequest::Library);
+    } else if args.iter().any(|a| a == "--show") {
+        ui.first_launch(hotkey::ShowRequest::Toggle);
+    }
+
 
     // Hotkey events, search results, toast expiry and focus loss all arrive
     // through this tick, so the daemon keeps working while hidden.

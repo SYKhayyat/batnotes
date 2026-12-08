@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Batnotes
+GenericName=Notes
+Comment=Capture a note without leaving what you are doing
+Exec=batnotes --show
+Icon=batnotes
+Terminal=false
+NoDisplay=false
+StartupNotify=false
+Categories=Utility;TextEditor;

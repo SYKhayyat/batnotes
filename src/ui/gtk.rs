@@ -31,6 +31,7 @@ use std::rc::{Rc, Weak};
 use std::time::Duration;
 
 use gtk4::gdk;
+use gtk4::gio;
 use gtk4::glib;
 use gtk4::prelude::*;
 
@@ -119,6 +120,7 @@ impl Ctx {
             eprintln!("batnotes: act {a:?}");
         }
         let focus_search = matches!(a, Action::FocusSearch);
+        let focus_name = matches!(a, Action::Rename);
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.app.borrow_mut().dispatch(a)
         }));
@@ -130,6 +132,9 @@ impl Ctx {
             ui.sync();
             if focus_search {
                 ui.library.focus_search();
+            }
+            if focus_name {
+                ui.editor.focus_name();
             }
         }
     }
@@ -333,6 +338,22 @@ impl Ui {
 
     pub fn is_visible(&self) -> bool {
         self.window.is_visible()
+    }
+
+    /// A first launch that was asked for with `--show` or `--show-notes`.
+    ///
+    /// A second launch hands the request to the running copy over the socket;
+    /// the first copy has to honour its own arguments, or `batnotes --show`
+    /// from a cold start opens nothing and reads as a broken app.
+    pub fn first_launch(&self, kind: crate::hotkey::ShowRequest) {
+        {
+            let mut app = self.ctx.app.borrow_mut();
+            match kind {
+                crate::hotkey::ShowRequest::Toggle => app.show(),
+                crate::hotkey::ShowRequest::Library => app.show_library(),
+            }
+        }
+        self.tick();
     }
 
     /// Called on a timer by the bootstrap so the daemon keeps ticking while
@@ -942,7 +963,7 @@ impl ChooserPage {
             "\u{25a6}",
             "My notes",
             &detail_text,
-            Action::ShowLibrary,
+            Action::OpenLibrary,
         );
         col.append(&lib_row);
 
@@ -1077,7 +1098,7 @@ fn choice_row(
 struct EditorPage {
     root: gtk4::Box,
     chrome: Chrome,
-    title: gtk4::Label,
+    name: gtk4::Entry,
     view: gtk4::TextView,
     /// What the buffer holds, as far as the UI knows. The buffer is written
     /// only when the app's text differs from this, so a keystroke never
@@ -1089,7 +1110,6 @@ struct EditorPage {
     export: gtk4::Button,
     delete: KeyButton,
     save: KeyButton,
-    last_title: RefCell<String>,
     last_dir: Cell<Option<Direction>>,
     last_has_id: Cell<Option<bool>>,
     last_keys: RefCell<String>,
@@ -1104,14 +1124,41 @@ impl EditorPage {
         col.append(&chrome.root);
         col.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
 
-        // The title, not the filename. The id is opaque and meaningless to a
-        // person; in the list it read as noise.
-        let title = gtk4::Label::new(None);
-        title.add_css_class("section-title");
-        title.set_xalign(0.0);
-        title.set_hexpand(true);
-        title.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
-        col.append(&title);
+        // The note's name: the file on disk. It previews what the title would
+        // produce while that is still true, and stops following the title the
+        // moment it is edited by hand (D2). This field is the only rename
+        // affordance there is (D12).
+        let name_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        let name_caption = gtk4::Label::new(Some("NAME"));
+        name_caption.add_css_class("overline");
+        name_caption.set_valign(gtk4::Align::Center);
+        name_row.append(&name_caption);
+        let name = gtk4::Entry::new();
+        name.add_css_class("name-field");
+        name.set_placeholder_text(Some("untitled"));
+        name.set_hexpand(true);
+        name.set_tooltip_text(Some("The file this note is saved as"));
+        name.connect_changed({
+            let ctx = ctx.clone();
+            move |e| {
+                if ctx.is_quiet() {
+                    return;
+                }
+                let text = e.text().to_string();
+                let a = ctx.state();
+                if a.ed_name_detached && a.ed_name == text {
+                    return;
+                }
+                drop(a);
+                ctx.act(Action::SetName(text));
+            }
+        });
+        name_row.append(&name);
+        let name_ext = gtk4::Label::new(Some(".txt"));
+        name_ext.add_css_class("subtitle");
+        name_ext.set_valign(gtk4::Align::Center);
+        name_row.append(&name_ext);
+        col.append(&name_row);
 
         let count = gtk4::Label::new(None);
         count.add_css_class("subtitle");
@@ -1160,8 +1207,8 @@ impl EditorPage {
         foot.append(&count);
 
         // Every action is reachable by button as well as by key.
-        let notes = KeyButton::build(ctx, "\u{25a6}  My notes", Command::ShowLibrary, "ghost");
-        notes.on_click(ctx, |c| c.act(Action::ShowLibrary));
+        let notes = KeyButton::build(ctx, "\u{25a6}  My notes", Command::OpenLibrary, "ghost");
+        notes.on_click(ctx, |c| c.act(Action::OpenLibrary));
         foot.append(&notes.button);
 
         // Direction was only ever reachable through a keyboard shortcut that
@@ -1211,7 +1258,7 @@ impl EditorPage {
         EditorPage {
             root: col,
             chrome,
-            title,
+            name,
             view,
             buffer_text,
             count,
@@ -1220,7 +1267,6 @@ impl EditorPage {
             export,
             delete,
             save,
-            last_title: RefCell::new(String::new()),
             last_dir: Cell::new(None),
             last_has_id: Cell::new(None),
             last_keys: RefCell::new(String::new()),
@@ -1233,35 +1279,44 @@ impl EditorPage {
         self.view.grab_focus();
     }
 
+    /// Put the caret in the name field (D12: `Ctrl+R`).
+    fn focus_name(&self) {
+        self.name.grab_focus();
+        self.name.select_region(0, -1);
+    }
+
     fn sync(&self, ctx: &Rc<Ctx>) {
-        let (title, dir, has_id, same_text, key_sig) = {
+        let (name_shown, dir, has_id, same_text, key_sig) = {
             let a = ctx.state();
-            let title = match &a.ed_id {
-                Some(id) => a
-                    .index
-                    .get(id)
-                    .map(|d| d.title.as_str().to_string())
-                    .unwrap_or_else(|| "Note".to_string()),
-                None => "New note".to_string(),
+            // An untouched empty draft shows the placeholder rather than the
+            // name it would get, which is what makes the field read as a field.
+            let name_shown = if !a.ed_name_detached && a.ed_text.trim().is_empty() {
+                String::new()
+            } else {
+                a.effective_name()
             };
             let same = self.buffer_text.borrow().as_str() == a.ed_text.as_str();
             // The buttons carry the key for their own action, so a rebinding
             // has to reach them.
             let key_sig = format!(
-                "{}|{}|{}|{}|{}|{}",
-                a.config.binding(Command::ShowLibrary),
+                "{}|{}|{}|{}|{}|{}|{}",
+                a.config.binding(Command::OpenLibrary),
                 a.config.binding(Command::ToggleDirection),
                 a.config.binding(Command::DeleteNote),
                 a.config.binding(Command::SaveClose),
                 a.config.binding(Command::Back),
                 a.config.binding(Command::Settings),
+                a.config.binding(Command::Rename),
             );
-            (title, a.ed_dir, a.ed_id.is_some(), same, key_sig)
+            (name_shown, a.ed_dir, a.ed_id.is_some(), same, key_sig)
         };
 
-        if *self.last_title.borrow() != title {
-            set_text(&self.title, &title);
-            *self.last_title.borrow_mut() = title;
+        // While the caret is in the name field the user is typing a name, not
+        // reading a preview: leave the text alone until they leave the field,
+        // which is also when a name they typed is shown back to them slugged.
+        if !self.name.has_focus() && self.name.text().as_str() != name_shown {
+            let _quiet = ctx.quiet();
+            self.name.set_text(&name_shown);
         }
 
         if self.last_dir.get() != Some(dir) {
@@ -1321,6 +1376,8 @@ fn count_text(text: &str) -> String {
 #[derive(PartialEq)]
 struct RowModel {
     id: String,
+    /// The file's name: what the note is called on disk.
+    name: String,
     title: String,
     preview: String,
     meta: String,
@@ -1525,7 +1582,7 @@ impl LibraryPage {
         let (count_line, query, selected, key, key_sig) = {
             let a = ctx.state();
             let count_line = format!(
-                "{} note{} on disk \u{00b7} search by title, file or content",
+                "{} note{} on disk \u{00b7} search names, titles and contents",
                 a.order.len(),
                 if a.order.len() == 1 { "" } else { "s" }
             );
@@ -1592,12 +1649,21 @@ impl LibraryPage {
                 };
                 Some(RowModel {
                     id: row.id.clone(),
+                    name: doc.name.as_str().to_string(),
                     title: doc.title.as_str().to_string(),
                     preview,
                     meta: format!(
-                        "{} \u{00b7} {} chars",
-                        pretty_ago(&doc.path),
-                        doc.content.chars().count()
+                        "{folder} \u{00b7} {ago} \u{00b7} {chars} chars",
+                        // D6: with several folders merged into one list, a row
+                        // has to say which folder it came from.
+                        folder = doc
+                            .path
+                            .parent()
+                            .and_then(|p| p.file_name())
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default(),
+                        ago = pretty_ago(&doc.path),
+                        chars = doc.content.chars().count(),
                     ),
                     rtl: doc.direction == Direction::Rtl,
                 })
@@ -1621,7 +1687,7 @@ impl LibraryPage {
             } else {
                 (
                     "Nothing matches",
-                    "Search covers titles, file names and the whole body \u{2014} in Hebrew too.",
+                    "Search covers names, titles and the whole body \u{2014} in Hebrew too.",
                 )
             };
             set_text(&self.empty_title, title);
@@ -1701,6 +1767,16 @@ fn note_row(ctx: &Rc<Ctx>, model: &RowModel) -> gtk4::ListBoxRow {
     let text_col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
     text_col.set_hexpand(true);
     set_direction(&text_col, if model.rtl { Direction::Rtl } else { Direction::Ltr });
+
+    // Name over title: the file it lives in, then what it says (D2).
+    let name = gtk4::Label::new(Some(&model.name));
+    name.add_css_class("note-name");
+    name.set_xalign(align);
+    name.set_hexpand(true);
+    name.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
+    // Two folders can hold the same file name, so the row carries the path.
+    name.set_tooltip_text(Some(&model.id));
+    text_col.append(&name);
 
     let title = gtk4::Label::new(Some(&model.title));
     title.add_css_class("note-title");
@@ -1789,7 +1865,6 @@ impl KeyRow {
                 {
                     let mut a = ctx.app.borrow_mut();
                     a.recording = Some(cmd);
-                    a.recording_global = false;
                 }
                 ctx.refresh();
             }
@@ -1810,6 +1885,7 @@ struct SettingsPage {
     // General
     theme: Segmented,
     preview_value: gtk4::Label,
+    preview_key: gtk4::Label,
     preview_minus: gtk4::Button,
     preview_plus: gtk4::Button,
     default_dir: Segmented,
@@ -1817,18 +1893,19 @@ struct SettingsPage {
     fsync: gtk4::Switch,
     keep_above: gtk4::Switch,
     use_portal: gtk4::Switch,
+    autostart: Option<gtk4::Switch>,
 
     // Keys
     key_rows: Vec<KeyRow>,
-    notes_row: gtk4::ListBoxRow,
-    notes_cap: gtk4::Label,
     restart_note: gtk4::Label,
     hotkey_state: gtk4::Label,
     hotkey_warn: gtk4::Label,
+    hotkey_help: gtk4::Label,
     apply: gtk4::Button,
 
     // Storage
-    storage_path: gtk4::Label,
+    roots_box: gtk4::Box,
+    roots_key: RefCell<String>,
     storage_stats: gtk4::Label,
 
     last_keys: RefCell<String>,
@@ -1907,10 +1984,17 @@ impl SettingsPage {
             }
         });
         preview_box.append(&preview_plus);
+        // The keyboard shortcut for this setting has no button of its own, so
+        // the row carries its key.
+        let preview_controls = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        preview_controls.append(&preview_box);
+        let preview_key = keycap("");
+        preview_key.set_tooltip_text(Some("More / fewer preview lines"));
+        preview_controls.append(&preview_key);
         general.append(&setting_row(
             "Preview lines",
             "How much of each note the list shows",
-            preview_box.upcast::<gtk4::Widget>(),
+            preview_controls.upcast::<gtk4::Widget>(),
         ));
 
         let default_dir = Segmented::build(ctx, &["LTR", "RTL"], |i| {
@@ -1954,6 +2038,18 @@ impl SettingsPage {
             use_portal.clone().upcast::<gtk4::Widget>(),
         ));
 
+        // D17: starting at login is its own switch. It used to be a hidden side
+        // effect of the shortcut button, with no way to see or reverse it.
+        let autostart = crate::platform::autostart_supported().then(|| {
+            let s = switch(ctx, Action::SetAutostart);
+            general.append(&setting_row(
+                "Start at login",
+                "Runs in the background so the global key works after a reboot",
+                s.clone().upcast::<gtk4::Widget>(),
+            ));
+            s
+        });
+
         // --- Keys ---
         let keys = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
         let list = gtk4::ListBox::new();
@@ -1964,11 +2060,6 @@ impl SettingsPage {
             list.append(&row.row);
             key_rows.push(row);
         }
-        // The second global key is a config field, not a command, so the loop
-        // above cannot render it — and while it was unrenderable it was also
-        // uneditable, despite being a real entry point.
-        let (notes_row, notes_cap) = notes_hotkey_row(ctx);
-        list.append(&notes_row);
         let key_scroller = gtk4::ScrolledWindow::builder()
             .child(&list)
             .vexpand(true)
@@ -2014,6 +2105,16 @@ impl SettingsPage {
         hotkey_state.set_xalign(0.0);
         keys.append(&hotkey_state);
 
+        // D15: which mechanism is live, and which one would work here. The
+        // three ways a global key can exist are not interchangeable, and
+        // guessing which one applies is the whole difficulty of this feature.
+        let hotkey_help = gtk4::Label::new(None);
+        hotkey_help.add_css_class("subtitle");
+        hotkey_help.set_wrap(true);
+        hotkey_help.set_xalign(0.0);
+        keys.append(&hotkey_help);
+
+        // D14: only offered where it can actually work.
         let apply = gtk4::Button::with_label("Apply desktop shortcut");
         apply.add_css_class("primary");
         apply.set_halign(gtk4::Align::Start);
@@ -2026,24 +2127,45 @@ impl SettingsPage {
 
         // --- Storage ---
         let storage = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
-        let storage_path = gtk4::Label::new(None);
-        storage_path.add_css_class("mono");
-        storage_path.set_xalign(0.0);
-        storage_path.set_selectable(true);
-        storage.append(&storage_path);
-        let storage_stats = gtk4::Label::new(None);
-        storage_stats.add_css_class("subtitle");
-        storage_stats.set_xalign(0.0);
-        storage.append(&storage_stats);
         let note = gtk4::Label::new(Some(
-            "order.toml holds the order. The .txt files are the truth.",
+            "Every folder below is one library. Removing a folder forgets it \u{2014} no file is ever deleted.",
         ));
         note.add_css_class("subtitle");
         note.set_wrap(true);
         note.set_xalign(0.0);
         storage.append(&note);
 
+        // D6: the folders, each with its own shown switch and Remove button.
+        let roots_box = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        storage.append(&roots_box);
+
+        let storage_stats = gtk4::Label::new(None);
+        storage_stats.add_css_class("subtitle");
+        storage_stats.set_xalign(0.0);
+        storage.append(&storage_stats);
+
         let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        let add_folder = gtk4::Button::with_label("Add folder\u{2026}");
+        add_folder.add_css_class("primary");
+        add_folder.connect_clicked({
+            let ctx = ctx.clone();
+            move |_| {
+                let dialog = gtk4::FileDialog::builder()
+                    .title("Add a folder of notes")
+                    .modal(true)
+                    .build();
+                let ctx = ctx.clone();
+                let window = ctx.ui().map(|u| u.window.clone());
+                dialog.select_folder(window.as_ref(), gio::Cancellable::NONE, move |result| {
+                    if let Ok(file) = result {
+                        if let Some(path) = file.path() {
+                            ctx.act(Action::AddRoot(path));
+                        }
+                    }
+                });
+            }
+        });
+        row.append(&add_folder);
         let button = |text: &str, act: Action| {
             let b = gtk4::Button::with_label(text);
             b.add_css_class("ghost");
@@ -2057,6 +2179,14 @@ impl SettingsPage {
         button("Rebuild index", Action::RebuildIndex);
         button("Open folder", Action::OpenNotesDir);
         storage.append(&row);
+
+        let order_note = gtk4::Label::new(Some(
+            "Each folder keeps its own .order.toml. The .txt files are the truth.",
+        ));
+        order_note.add_css_class("subtitle");
+        order_note.set_wrap(true);
+        order_note.set_xalign(0.0);
+        storage.append(&order_note);
 
         for (name, child) in [
             ("general", general.upcast::<gtk4::Widget>()),
@@ -2080,6 +2210,7 @@ impl SettingsPage {
             stack,
             theme,
             preview_value,
+            preview_key,
             preview_minus,
             preview_plus,
             default_dir,
@@ -2087,14 +2218,15 @@ impl SettingsPage {
             fsync,
             keep_above,
             use_portal,
+            autostart,
             key_rows,
-            notes_row,
-            notes_cap,
             restart_note,
             hotkey_state,
             hotkey_warn,
+            hotkey_help,
             apply,
-            storage_path,
+            roots_box,
+            roots_key: RefCell::new(String::new()),
             storage_stats,
             last_keys: RefCell::new(String::new()),
         }
@@ -2140,7 +2272,7 @@ impl SettingsPage {
     }
 
     fn sync_general(&self, ctx: &Rc<Ctx>) {
-        let (theme, lines, dir, focus, fsync, keep, portal) = {
+        let (theme, lines, dir, focus, fsync, keep, portal, autostart, preview_key) = {
             let a = ctx.state();
             (
                 a.config.theme,
@@ -2150,6 +2282,8 @@ impl SettingsPage {
                 a.config.fsync,
                 a.config.keep_above,
                 a.config.use_portal,
+                a.autostart,
+                ui::pretty_key(&a.config.binding(Command::TogglePreviewLines)),
             )
         };
         // Writing widget state emits the very signals these switches listen
@@ -2170,74 +2304,88 @@ impl SettingsPage {
         set_switch(&self.fsync, fsync);
         set_switch(&self.keep_above, keep);
         set_switch(&self.use_portal, portal);
+        set_text(&self.preview_key, &preview_key);
+        if let Some(sw) = &self.autostart {
+            set_switch(sw, autostart);
+        }
     }
 
     fn sync_keys(&self, ctx: &Rc<Ctx>) {
-        let (recording, recording_global, conflicts, restart, ok, backend, detail, notes_key, notes_clash) = {
+        let (recording, conflicts, restart, ok, backend, detail) = {
             let a = ctx.state();
-            let notes_clash = HotkeySpec::parse(&a.config.notes_hotkey)
-                .ok()
-                .zip(HotkeySpec::parse(&a.config.binding(Command::Invoke)).ok())
-                .map(|(x, y)| x.normalised() == y.normalised())
-                .unwrap_or(false);
             (
                 a.recording,
-                a.recording_global,
                 a.conflicts.clone(),
                 a.trigger_restart_pending,
                 a.hotkey.status.trigger_confirmed,
                 a.hotkey.status.backend.label(),
                 a.hotkey.status.detail.clone(),
-                a.config.notes_hotkey.clone(),
-                notes_clash,
             )
         };
 
-        let a = ctx.state();
-        for kr in &self.key_rows {
-            let is_recording = recording == Some(kr.cmd) && !recording_global;
-            let text = if is_recording {
-                "press keys\u{2026}".to_string()
-            } else {
-                ui::pretty_key(&a.config.binding(kr.cmd))
-            };
-            set_text(&kr.cap, &text);
-            let conflict = conflicts.contains(&kr.cmd);
-            set_class(&kr.cap, "conflict", conflict);
-            set_class(&kr.row, "conflict", conflict);
+        {
+            let a = ctx.state();
+            for kr in &self.key_rows {
+                let is_recording = recording == Some(kr.cmd);
+                let text = if is_recording {
+                    "press keys\u{2026}".to_string()
+                } else {
+                    ui::pretty_key(&a.config.binding(kr.cmd))
+                };
+                set_text(&kr.cap, &text);
+                let conflict = conflicts.contains(&kr.cmd);
+                set_class(&kr.cap, "conflict", conflict);
+                set_class(&kr.row, "conflict", conflict);
+            }
         }
-        drop(a);
-
-        let notes_text = if recording_global {
-            "press keys\u{2026}".to_string()
-        } else {
-            ui::pretty_key(&notes_key)
-        };
-        set_text(&self.notes_cap, &notes_text);
-        set_class(&self.notes_cap, "conflict", notes_clash);
-        set_class(&self.notes_row, "conflict", notes_clash);
 
         set_visible(&self.restart_note, restart);
         set_visible(&self.hotkey_warn, !ok);
-        set_visible(&self.apply, !ok);
+        // D14: the button is only offered on a desktop that reads what it
+        // writes. Everywhere else the help line says what to do instead.
+        let can_write = crate::hotkey::writes_kde_shortcuts();
+        set_visible(&self.apply, !ok && can_write);
+        set_text(
+            &self.hotkey_help,
+            if can_write {
+                "This desktop takes its global shortcuts from kglobalshortcutsrc, which is what the button above writes."
+            } else {
+                "This desktop does not read kglobalshortcutsrc. Bind `batnotes --show` in your own keyboard settings \u{2014} it signals the running copy over a socket and exits."
+            },
+        );
         set_text(&self.hotkey_state, &format!("{backend} \u{2014} {detail}"));
         set_class(&self.hotkey_state, "ok", ok);
         set_class(&self.hotkey_state, "warn", !ok);
     }
 
     fn sync_storage(&self, ctx: &Rc<Ctx>) {
-        let (dir, count, bytes) = {
+        let (roots, count, bytes) = {
             let a = ctx.state();
-            (
-                a.config.notes_dir.display().to_string(),
-                a.order.len(),
-                a.total_bytes,
-            )
+            (a.config.roots.clone(), a.order.len(), a.total_bytes)
         };
-        set_text(&self.storage_path, &dir);
+
+        let key = roots
+            .iter()
+            .map(|r| format!("{}={}", r.path.display(), r.shown))
+            .collect::<Vec<_>>()
+            .join("|");
+        if *self.roots_key.borrow() != key {
+            *self.roots_key.borrow_mut() = key;
+            while let Some(c) = self.roots_box.first_child() {
+                self.roots_box.remove(&c);
+            }
+            for root in &roots {
+                self.roots_box.append(&root_row(ctx, root));
+            }
+        }
+
         set_text(
             &self.storage_stats,
-            &format!("{count} note files \u{00b7} {:.1} KB on disk", bytes as f64 / 1024.0),
+            &format!(
+                "{count} note{} visible \u{00b7} {:.1} KB on disk",
+                if count == 1 { "" } else { "s" },
+                bytes as f64 / 1024.0
+            ),
         );
     }
 }
@@ -2266,50 +2414,52 @@ fn set_switch(s: &gtk4::Switch, v: bool) {
     }
 }
 
-/// The "open my notes" global key, which lives in the config rather than in
-/// the bindings table.
-fn notes_hotkey_row(ctx: &Rc<Ctx>) -> (gtk4::ListBoxRow, gtk4::Label) {
-    let row = gtk4::ListBoxRow::new();
+/// One folder in Settings -> Storage: show it or hide it, and forget it.
+fn root_row(ctx: &Rc<Ctx>, root: &crate::config::Root) -> gtk4::Box {
+    let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
     row.add_css_class("keys-row");
-    let inner = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
 
-    let label = gtk4::Label::new(Some("Go straight to My notes"));
-    label.set_xalign(0.0);
-    label.set_hexpand(true);
-    label.set_wrap(true);
-    label.set_valign(gtk4::Align::Center);
-    inner.append(&label);
-
-    let detail = gtk4::Label::new(Some("Global. Opens the list without capturing."));
-    detail.add_css_class("subtitle");
-    detail.set_xalign(0.0);
-    detail.set_hexpand(true);
-    detail.set_wrap(true);
-    detail.set_valign(gtk4::Align::Center);
-    inner.append(&detail);
-
-    let cap = keycap("");
-    inner.append(&cap);
-
-    let rec = gtk4::Button::with_label("Record");
-    rec.add_css_class("ghost");
-    rec.set_valign(gtk4::Align::Center);
-    rec.set_tooltip_text(Some("Press the new key combination"));
-    rec.connect_clicked({
+    let shown = gtk4::Switch::new();
+    shown.set_active(root.shown);
+    shown.set_valign(gtk4::Align::Center);
+    shown.set_tooltip_text(Some("Show this folder in the library"));
+    shown.connect_state_set({
         let ctx = ctx.clone();
-        move |_| {
-            {
-                let mut a = ctx.app.borrow_mut();
-                a.recording = Some(Command::OpenLibrary);
-                a.recording_global = true;
+        let path = root.path.clone();
+        move |_, _| {
+            if ctx.is_quiet() {
+                return glib::Propagation::Stop;
             }
-            ctx.refresh();
+            // Applying the action rebuilds this list, which would destroy the
+            // switch whose signal is being handled. Let the handler return
+            // first and do the work on the next idle turn.
+            let ctx = ctx.clone();
+            let path = path.clone();
+            glib::idle_add_local_once(move || ctx.act(Action::ToggleRoot(path)));
+            glib::Propagation::Stop
         }
     });
-    inner.append(&rec);
+    row.append(&shown);
 
-    row.set_child(Some(&inner));
-    (row, cap)
+    let label = gtk4::Label::new(Some(&root.path.display().to_string()));
+    label.add_css_class("mono");
+    label.set_xalign(0.0);
+    label.set_hexpand(true);
+    label.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
+    row.append(&label);
+
+    let remove = gtk4::Button::with_label("Remove");
+    remove.add_css_class("ghost");
+    remove.set_valign(gtk4::Align::Center);
+    remove.set_tooltip_text(Some("Forget this folder. Its notes are not touched."));
+    remove.connect_clicked({
+        let ctx = ctx.clone();
+        let path = root.path.clone();
+        move |_| ctx.act(Action::RemoveRoot(path.clone()))
+    });
+    row.append(&remove);
+
+    row
 }
 
 /// A settings line: what it does on the left, the control on the right.
@@ -2359,25 +2509,12 @@ impl Ui {
                     if key == gdk::Key::Escape {
                         if let Ok(mut a) = ctx.app.try_borrow_mut() {
                             a.recording = None;
-                            a.recording_global = false;
                         }
                         ctx.refresh();
                         return glib::Propagation::Stop;
                     }
                     if let Some(combo) = ui::combo_from(&key, keycode, &state) {
-                        // The second global key is a config field, so it is
-                        // recorded through a different action.
-                        let global = ctx
-                            .app
-                            .try_borrow()
-                            .map(|a| a.recording_global)
-                            .unwrap_or(false);
-                        let action = if global {
-                            Action::SetNotesHotkey(combo)
-                        } else {
-                            Action::SetBinding(cmd, combo)
-                        };
-                        ctx.act(action);
+                        ctx.act(Action::SetBinding(cmd, combo));
                         return glib::Propagation::Stop;
                     }
                     return glib::Propagation::Proceed;
@@ -2461,26 +2598,31 @@ pub fn action_for(app: &App, combo: &str, typing: bool) -> Option<Action> {
         return None;
     }
     let cmd = command_for_combo(&app.config.bindings, combo)?;
-    let has_selection = app.view == View::Library && !app.rows.is_empty();
+    let in_library = app.view == View::Library;
+    let has_selection = in_library && !app.rows.is_empty();
     Some(match cmd {
-        Command::Invoke | Command::ToggleOverlay => Action::Close,
+        Command::Invoke => Action::Close,
         Command::NewNote => Action::NewNote,
-        Command::OpenLibrary => match app.view {
-            View::Chooser => Action::ShowLibrary,
-            _ => Action::OpenLibrary,
-        },
-        Command::ShowLibrary => Action::ShowLibrary,
+        Command::OpenLibrary => Action::OpenLibrary,
         Command::Settings => Action::OpenSettings,
-        Command::Save => Action::Save { close: false },
-        Command::SaveClose => Action::Save { close: true },
         Command::Back => Action::Back,
-        Command::FocusSearch => Action::FocusSearch,
-        Command::ToggleDirection => Action::SetDirection(app.ed_dir.other()),
-        Command::TogglePreviewLines => Action::SetPreviewLines(if app.config.preview_lines >= 8 {
-            1
-        } else {
-            app.config.preview_lines + 1
-        }),
+        // Everything below means something in one view only. A command that
+        // fired in a view where its action means nothing is a key the user
+        // reads as broken, so the view is part of the binding (D22).
+        Command::Save if app.view == View::Editor => Action::Save { close: false },
+        Command::SaveClose if app.view == View::Editor => Action::Save { close: true },
+        Command::Rename if app.view == View::Editor => Action::Rename,
+        Command::ToggleDirection if app.view == View::Editor => {
+            Action::SetDirection(app.ed_dir.other())
+        }
+        Command::FocusSearch if in_library => Action::FocusSearch,
+        Command::TogglePreviewLines if in_library => {
+            Action::SetPreviewLines(if app.config.preview_lines >= 8 {
+                1
+            } else {
+                app.config.preview_lines + 1
+            })
+        }
         Command::DeleteNote if has_selection => {
             Action::ConfirmDelete(app.rows.get(app.selected)?.id.clone())
         }
@@ -2745,7 +2887,9 @@ switch slider {{ background: {raised}; }}
   transition: border-color 160ms ease;
 }}
 .writing:focus {{ border-color: {accent}; }}
-.section-title {{ font-family: {serif}; font-weight: 400; font-size: 26px; color: {ink}; letter-spacing: -0.02em; }}
+.name-field {{
+  font-family: monospace; font-size: 13px; padding: 5px 9px;
+}}
 
 /* --- library -------------------------------------------------------- */
 .note-surface {{ background: transparent; }}
@@ -2755,6 +2899,7 @@ switch slider {{ background: {raised}; }}
 }}
 .note-row:hover {{ background: {wash}; padding-left: 14px; }}
 .note-row.selected {{ background: {wash}; border-left: 2px solid {accent}; padding-left: 12px; }}
+.note-name {{ font-family: monospace; font-size: 10.5px; color: {faint}; letter-spacing: 0.03em; }}
 .note-title {{ font-weight: 650; font-size: 14px; color: {ink}; }}
 .note-preview {{ color: {soft}; font-size: 12.5px; }}
 .row-delete {{ opacity: 0.55; }}
@@ -2877,7 +3022,7 @@ switch slider {{ background: {raised}; }}
 
 #[cfg(test)]
 mod key_tests {
-    use super::command_for_combo;
+    use super::{action_for, command_for_combo};
     use crate::config::{Command, Config};
 
     fn resolve(cfg: &Config, combo: &str) -> Option<Command> {
@@ -2892,8 +3037,7 @@ mod key_tests {
         for (cmd, binding) in &cfg.bindings {
             let spec = crate::hotkey::HotkeySpec::parse(binding)
                 .unwrap_or_else(|_| panic!("{binding:?} should parse"));
-            // Invoke and ToggleOverlay deliberately share a binding and both
-            // close the overlay, so either is the right answer here.
+            // One command per key (D22), so the round trip has one answer.
             assert!(
                 resolve(&cfg, &spec.normalised()).is_some(),
                 "{cmd:?} should resolve from {binding:?}"
@@ -2904,12 +3048,39 @@ mod key_tests {
     #[test]
     fn the_essentials_resolve_from_what_gtk_reports_for_those_keys() {
         let cfg = Config::default();
-        // Escape, New note, Save & close, My notes.
+        // Escape, New note, Save & close, My notes (SRS F4: Alt-A / Alt-B).
         assert_eq!(resolve(&cfg, "Escape"), Some(Command::Back));
-        assert_eq!(resolve(&cfg, "A"), Some(Command::NewNote));
+        assert_eq!(resolve(&cfg, "Alt+A"), Some(Command::NewNote));
         assert_eq!(resolve(&cfg, "Ctrl+Enter"), Some(Command::SaveClose));
         assert_eq!(resolve(&cfg, "Ctrl+S"), Some(Command::Save));
-        assert!(resolve(&cfg, "B").is_some(), "B reaches the library");
+        assert_eq!(resolve(&cfg, "Alt+B"), Some(Command::OpenLibrary));
+        assert_eq!(resolve(&cfg, "Ctrl+R"), Some(Command::Rename));
+        // No command is bound to a bare letter any more.
+        assert_eq!(resolve(&cfg, "A"), None);
+        assert_eq!(resolve(&cfg, "B"), None);
+    }
+
+    #[test]
+    fn a_key_only_fires_in_the_view_where_it_means_something() {
+        let d = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.roots = vec![crate::config::Root::new(d.path().join("notes"))];
+        let mut app = crate::app::App::for_test(cfg, d.path().join("config.toml"));
+        app.new_draft();
+        app.ed_text = "a note".into();
+        app.save(false);
+        let id = app.order[0].clone();
+
+        // In the library, Ctrl+S is not a save: there is nothing to save.
+        app.dispatch(crate::ui::Action::OpenLibrary);
+        assert_eq!(action_for(&app, "Ctrl+S", false), None);
+        // In the editor it is.
+        app.dispatch(crate::ui::Action::OpenNote(id));
+        assert_eq!(action_for(&app, "Ctrl+S", false), Some(crate::ui::Action::Save { close: false }));
+        assert_eq!(action_for(&app, "Ctrl+R", false), Some(crate::ui::Action::Rename));
+        // Renaming is editor-only, and Ctrl+R in the list means nothing.
+        app.dispatch(crate::ui::Action::OpenLibrary);
+        assert_eq!(action_for(&app, "Ctrl+R", false), None);
     }
 
     #[test]
@@ -2922,10 +3093,127 @@ mod key_tests {
         for (cmd, binding) in &cfg.bindings {
             let spec = crate::hotkey::HotkeySpec::parse(binding)
                 .unwrap_or_else(|_| panic!("{binding:?} should parse"));
-            // Invoke and ToggleOverlay deliberately share a binding and both
-            // close the overlay, so the first match is the correct answer.
+            // The user's own config must round-trip the same way.
             let got = resolve(&cfg, &spec.normalised());
             assert!(got.is_some(), "{cmd:?} should resolve from {binding:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::*;
+    use crate::app::App;
+    use crate::ui::Tab;
+
+    /// A real window on whatever display this process has, or `None` when
+    /// there is none — a CI job without a display skips rather than fails.
+    fn headless_ui(dir: &std::path::Path) -> Option<Rc<Ui>> {
+        if gtk4::init().is_err() {
+            return None;
+        }
+        let mut cfg = crate::config::Config::default();
+        cfg.roots = vec![crate::config::Root::new(dir.join("notes"))];
+        let app = App::for_test(cfg, dir.join("config.toml"));
+        let window = gtk4::Window::builder()
+            .title("batnotes")
+            .default_width(620)
+            .default_height(470)
+            .build();
+        Some(build(app, window))
+    }
+
+    /// D20. The state machine is covered by unit tests; nothing covered the
+    /// widgets. Several of the last round of bugs — nothing focused in the
+    /// list, a `Ref` outliving an `if let` around `act`, the confirmation
+    /// pinned to the top — only appeared once a window existed. Building one,
+    /// ticking, and dispatching every widget-bearing action is what makes
+    /// those reproducible without a person watching.
+    #[test]
+    fn the_window_builds_and_survives_every_action() {
+        let d = tempfile::tempdir().unwrap();
+        let Some(ui) = headless_ui(d.path()) else {
+            eprintln!("no display available: skipping the window test");
+            return;
+        };
+        ui.tick();
+
+        // Typing goes through the real TextView, as it does for a user.
+        ui.ctx.act(Action::NewNote);
+        ui.tick();
+        ui.editor
+            .view
+            .buffer()
+            .set_text("Grocery list for Friday\n- bread");
+        ui.tick();
+        assert_eq!(
+            ui.editor.name.text().as_str(),
+            "grocery-list-for-friday",
+            "the name field previews the file name the note will get"
+        );
+        ui.ctx.act(Action::Save { close: true });
+        ui.tick();
+        assert!(
+            d.path().join("notes/grocery-list-for-friday.txt").exists(),
+            "saving writes the note under its readable name"
+        );
+
+        let id = ui.ctx.state().order.first().cloned().expect("one note");
+        let root = d.path().join("notes");
+        let actions = vec![
+            Action::OpenLibrary,
+            Action::Select(0),
+            Action::ConfirmDelete(id.clone()),
+            Action::DismissConfirm,
+            Action::MoveSelected(1),
+            Action::SetQuery("grocer".into()),
+            Action::FocusSearch,
+            Action::OpenNote(id.clone()),
+            Action::SetDirection(Direction::Ltr),
+            Action::Rename,
+            Action::SetName("Renamed by hand".into()),
+            Action::Save { close: false },
+            Action::OpenSettings,
+            Action::SelectTab(Tab::Keys),
+            Action::SelectTab(Tab::Storage),
+            Action::ToggleRoot(root.clone()),
+            Action::ToggleRoot(root),
+            Action::SelectTab(Tab::General),
+            Action::SetTheme(config::Theme::Dark),
+            Action::SetPreviewLines(5),
+            Action::SetFocusLoss(FocusLoss::Prompt),
+            Action::SetFsync(false),
+            Action::SetKeepAbove(false),
+            Action::SetUsePortal(false),
+            Action::SetAutostart(false),
+            Action::SetBinding(Command::Save, "Ctrl+Shift+S".into()),
+            Action::ResetBindings,
+            Action::RebuildIndex,
+            Action::SetDefaultDirection(Direction::Ltr),
+            Action::Back,
+            Action::OpenLibrary,
+            Action::Back,
+            Action::Close,
+            Action::DismissToast,
+            Action::DismissError,
+            Action::DismissWarning,
+            Action::DismissPrompt,
+            Action::PromptAction(ui::PROMPT_STAY.into()),
+        ];
+        for a in actions {
+            ui.ctx.act(a);
+            ui.tick();
+        }
+
+        // The name field's edit reached the disk: the note is now the file the
+        // user asked for, and the old name is gone.
+        assert!(
+            d.path().join("notes/renamed-by-hand.txt").exists(),
+            "renaming from the name field renames the file"
+        );
+        assert!(
+            !d.path().join("notes/grocery-list-for-friday.txt").exists(),
+            "and does not leave the old one behind"
+        );
     }
 }

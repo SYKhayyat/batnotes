@@ -108,3 +108,62 @@ pub fn apply_keep_above(title: &str) -> bool {
 pub fn apply_keep_above(_title: &str) -> bool {
     false
 }
+
+// ---- autostart (D17) -------------------------------------------------------
+
+/// Where the desktop looks for programs to start at login.
+#[cfg(target_os = "linux")]
+fn autostart_path() -> Option<std::path::PathBuf> {
+    Some(dirs::config_dir()?.join("autostart/batnotes.desktop"))
+}
+
+/// Starting at login is only wired up where it is a file in a known place.
+/// macOS and Windows would each need their own mechanism (a LaunchAgent, a
+/// registry value), and neither is worth writing blind.
+pub fn autostart_supported() -> bool {
+    cfg!(target_os = "linux")
+}
+
+pub fn autostart_enabled() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        autostart_path().map(|p| p.exists()).unwrap_or(false)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// Write or remove the login entry. It is its own switch, not a side effect of
+/// the shortcut button, so it can be seen and reversed.
+pub fn set_autostart(on: bool) -> anyhow::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        let path = autostart_path()
+            .ok_or_else(|| anyhow::anyhow!("no XDG config directory"))?;
+        if !on {
+            if path.exists() {
+                std::fs::remove_file(&path)?;
+            }
+            return Ok(());
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let exe = std::env::current_exe()?;
+        std::fs::write(
+            &path,
+            format!(
+                "[Desktop Entry]\nType=Application\nName=Batnotes\nComment=Start the notes overlay in the background\nExec={}\nTerminal=false\nX-GNOME-Autostart-enabled=true\n",
+                exe.display()
+            ),
+        )?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = on;
+        anyhow::bail!("starting at login is not implemented on this platform")
+    }
+}

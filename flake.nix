@@ -23,6 +23,12 @@
         # crash is diagnosable instead of an anonymous core dump.
         cargoBuildFlags = [ "--release" ];
         doCheck = false;
+        # D18: the menu entry and the icon install with the binary, so the app
+        # can be found and launched without knowing the command.
+        postInstall = ''
+          install -Dm644 assets/batnotes.svg $out/share/icons/hicolor/scalable/apps/batnotes.svg
+          install -Dm644 assets/batnotes.desktop $out/share/applications/batnotes.desktop
+        '';
         meta = {
           mainProgram = "batnotes";
           description = "Minimal notes overlay with first-class Hebrew";

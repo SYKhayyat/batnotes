@@ -7,17 +7,22 @@ use anyhow::Result;
 use crate::model::Direction;
 
 /// Every command the app exposes. Order matters: it is the order the settings
-/// screen and the footer hint bar render in.
+/// screen renders in.
+///
+/// One command per action. `OpenLibrary` covers the chooser and the editor:
+/// they used to be two commands that differed only in which view you were
+/// standing in, which is a distinction the app does not need and the user
+/// cannot see (D22).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Command {
+    /// The one global key: show the overlay, or close it.
     Invoke,
-    ToggleOverlay,
     NewNote,
     OpenLibrary,
-    /// Editor to library, without losing the buffer.
-    ShowLibrary,
     FocusSearch,
+    /// Put the caret in the editor's name field.
+    Rename,
     Save,
     SaveClose,
     Back,
@@ -31,10 +36,10 @@ pub enum Command {
 
 pub const ALL_COMMANDS: &[Command] = &[
     Command::Invoke,
-    Command::ToggleOverlay,
     Command::NewNote,
     Command::OpenLibrary,
     Command::FocusSearch,
+    Command::Rename,
     Command::Save,
     Command::SaveClose,
     Command::Back,
@@ -44,18 +49,16 @@ pub const ALL_COMMANDS: &[Command] = &[
     Command::MoveDown,
     Command::ToggleDirection,
     Command::TogglePreviewLines,
-    Command::ShowLibrary,
 ];
 
 impl Command {
     pub fn label(self) -> &'static str {
         match self {
-            Command::Invoke => "Invoke / dismiss overlay",
-            Command::ToggleOverlay => "Show overlay",
-            Command::NewNote => "Chooser → New note",
-            Command::OpenLibrary => "Chooser → My notes",
-            Command::ShowLibrary => "Editor → My notes",
+            Command::Invoke => "Show / hide the overlay",
+            Command::NewNote => "New note",
+            Command::OpenLibrary => "My notes",
             Command::FocusSearch => "Focus library search",
+            Command::Rename => "Rename the note",
             Command::Save => "Save note (stay open)",
             Command::SaveClose => "Save note and close",
             Command::Back => "Back / close",
@@ -71,27 +74,51 @@ impl Command {
     pub fn detail(self) -> &'static str {
         match self {
             Command::Invoke => "Global. Works from any application.",
-            Command::ToggleOverlay => "Global. Toggles the overlay.",
-            Command::NewNote => "From the chooser.",
-            Command::OpenLibrary => "From the chooser.",
-            Command::ShowLibrary => "From the editor, without discarding the draft.",
+            Command::NewNote => "From the chooser or the list.",
+            Command::OpenLibrary => "From the chooser and the editor.",
             Command::FocusSearch => "In the library.",
+            Command::Rename => "In the editor. Focuses the name field.",
             Command::Save => "Keeps you in the editor.",
             Command::SaveClose => "Returns you to the chooser.",
             Command::Back => "Respects the unsaved-changes guard.",
             Command::Settings => "From any view.",
             Command::DeleteNote => "In the library. Always confirmed.",
-            Command::MoveUp => "In the library.",
-            Command::MoveDown => "In the library.",
+            Command::MoveUp => "In the library, within the note's folder.",
+            Command::MoveDown => "In the library, within the note's folder.",
             Command::ToggleDirection => "In the editor.",
             Command::TogglePreviewLines => "In the library.",
         }
     }
 
-    /// Only these can ever be global. The rest are meaningless without a
-    /// focused window, and advertising them as global would be a lie.
+    /// Only this one can be global: the rest are meaningless without a focused
+    /// window, and advertising them as global would be a lie.
     pub fn can_be_global(self) -> bool {
-        matches!(self, Command::Invoke | Command::ToggleOverlay)
+        matches!(self, Command::Invoke)
+    }
+
+    /// The name this command is stored under, which is also what a config file
+    /// from an older build will use.
+    pub fn key(self) -> &'static str {
+        match self {
+            Command::Invoke => "invoke",
+            Command::NewNote => "new_note",
+            Command::OpenLibrary => "open_library",
+            Command::FocusSearch => "focus_search",
+            Command::Rename => "rename",
+            Command::Save => "save",
+            Command::SaveClose => "save_close",
+            Command::Back => "back",
+            Command::Settings => "settings",
+            Command::DeleteNote => "delete_note",
+            Command::MoveUp => "move_up",
+            Command::MoveDown => "move_down",
+            Command::ToggleDirection => "toggle_direction",
+            Command::TogglePreviewLines => "toggle_preview_lines",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Command> {
+        ALL_COMMANDS.iter().copied().find(|c| c.key() == key)
     }
 }
 
@@ -100,11 +127,12 @@ pub type Bindings = BTreeMap<Command, String>;
 fn defaults() -> Vec<(Command, &'static str)> {
     vec![
         (Command::Invoke, "Meta+Shift+Space"),
-        (Command::ToggleOverlay, "Meta+Shift+Space"),
-        (Command::NewNote, "A"),
-        (Command::OpenLibrary, "B"),
-        (Command::ShowLibrary, "Alt+B"),
+        // SRS F4: the chooser pair is Alt-A / Alt-B. Bare letters were faster
+        // but fired while the list had focus (D4).
+        (Command::NewNote, "Alt+A"),
+        (Command::OpenLibrary, "Alt+B"),
         (Command::FocusSearch, "Slash"),
+        (Command::Rename, "Ctrl+R"),
         (Command::Save, "Ctrl+S"),
         (Command::SaveClose, "Ctrl+Enter"),
         (Command::Back, "Escape"),
@@ -119,6 +147,22 @@ fn defaults() -> Vec<(Command, &'static str)> {
 
 pub fn default_bindings() -> Bindings {
     defaults().into_iter().map(|(k, v)| (k, v.to_string())).collect()
+}
+
+/// Read a bindings table without failing the whole config file over one key.
+///
+/// Commands get added and (as D22 did) removed. A strict map makes removing a
+/// command destroy every other binding the user had, because one unknown key
+/// fails the parse for the entire file.
+fn de_bindings<'de, D>(d: D) -> std::result::Result<Bindings, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = BTreeMap::<String, String>::deserialize(d)?;
+    Ok(raw
+        .into_iter()
+        .filter_map(|(k, v)| Command::from_key(&k).map(|c| (c, v)))
+        .collect())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -144,7 +188,10 @@ impl FocusLoss {
 
 impl Default for FocusLoss {
     fn default() -> Self {
-        FocusLoss::Prompt
+        // D3: hiding already saves quietly, so the prompt asked for a decision
+        // about work that was already safe. The mechanism stays; the default
+        // stops interrupting.
+        FocusLoss::AutoHide
     }
 }
 
@@ -172,6 +219,51 @@ impl Default for Theme {
     fn default() -> Self {
         Theme::Light
     }
+}
+
+/// One folder of notes.
+///
+/// Serialised as a table (`path` + `shown`), but a bare string is accepted
+/// too, so `roots = ["/home/me/notes"]` works and a hand-written config stays
+/// pleasant to edit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Root {
+    pub path: PathBuf,
+    /// Whether the library lists this folder. Hiding narrows the list; it
+    /// never touches the files and never forgets the folder.
+    pub shown: bool,
+}
+
+impl Root {
+    pub fn new(path: impl Into<PathBuf>) -> Root {
+        Root { path: path.into(), shown: true }
+    }
+}
+
+impl<'de> Deserialize<'de> for Root {
+    fn deserialize<D>(d: D) -> std::result::Result<Root, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Spec {
+            Path(PathBuf),
+            Table {
+                path: PathBuf,
+                #[serde(default = "yes")]
+                shown: bool,
+            },
+        }
+        Ok(match Spec::deserialize(d)? {
+            Spec::Path(path) => Root { path, shown: true },
+            Spec::Table { path, shown } => Root { path, shown },
+        })
+    }
+}
+
+fn yes() -> bool {
+    true
 }
 
 /// A named colour, so the palette is data rather than code and the user can
@@ -240,7 +332,12 @@ impl Palette {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
-    pub notes_dir: PathBuf,
+    /// Every folder the library reads, in the order the list shows them.
+    pub roots: Vec<Root>,
+    /// The single folder builds before D6 stored. Read once, folded into
+    /// `roots`, and never written again.
+    #[serde(default, skip_serializing, rename = "notes_dir")]
+    pub legacy_notes_dir: Option<PathBuf>,
     pub preview_lines: usize,
     pub default_direction: Direction,
     pub focus_loss: FocusLoss,
@@ -253,30 +350,27 @@ pub struct Config {
     /// Keep the overlay above other windows while it is open, so typing in
     /// the window underneath does not bury the thing you are writing.
     pub keep_above: bool,
-    /// Second global key: opens the note list directly. The invoke key is
-    /// capture-only, so review needs its own entry point.
-    pub notes_hotkey: String,
     pub ui_font: Option<PathBuf>,
     pub heading_font: Option<PathBuf>,
     pub theme: Theme,
     pub palette: Palette,
     pub dark_palette: Palette,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_bindings")]
     pub bindings: Bindings,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Config {
-            notes_dir: default_notes_dir(),
+            roots: vec![Root::new(default_notes_dir())],
+            legacy_notes_dir: None,
             preview_lines: 3,
             default_direction: Direction::Rtl,
-            focus_loss: FocusLoss::Prompt,
+            focus_loss: FocusLoss::AutoHide,
             delete_empty_draft: true,
             fsync: true,
             use_portal: false,
             keep_above: true,
-            notes_hotkey: "Meta+Shift+L".to_string(),
             ui_font: None,
             heading_font: None,
             theme: Theme::Light,
@@ -322,6 +416,7 @@ impl Config {
                 for (k, v) in d {
                     cfg.bindings.entry(k).or_insert(v);
                 }
+                cfg.migrate();
                 let warnings = cfg.validate();
                 Ok(Loaded { config: cfg, warning: (!warnings.is_empty()).then(|| warnings.join("; ")) })
             }
@@ -341,6 +436,40 @@ impl Config {
                 })
             }
         }
+    }
+
+    /// Fold older settings into the current shape.
+    ///
+    /// Only the *old defaults* are migrated. A user who deliberately bound
+    /// `A` keeps `A`.
+    fn migrate(&mut self) {
+        // D6: `notes_dir` became the first entry of `roots`. A config that
+        // predates `roots` deserialises with the default folder in it, so the
+        // legacy field wins only when nothing else chose a folder.
+        if let Some(legacy) = self.legacy_notes_dir.clone() {
+            let untouched = self.roots.is_empty() || self.roots == vec![Root::new(default_notes_dir())];
+            if untouched {
+                self.roots = vec![Root::new(legacy)];
+            }
+        }
+        if self.roots.is_empty() {
+            self.roots.push(Root::new(default_notes_dir()));
+        }
+        // D4: bare A / B were the old chooser keys.
+        let is = |bindings: &Bindings, c: Command, v: &str| {
+            bindings.get(&c).map(|b| b.as_str() == v).unwrap_or(false)
+        };
+        if is(&self.bindings, Command::NewNote, "A") {
+            self.bindings.insert(Command::NewNote, "Alt+A".into());
+        }
+        if is(&self.bindings, Command::OpenLibrary, "B") {
+            self.bindings.insert(Command::OpenLibrary, "Alt+B".into());
+        }
+    }
+
+    /// The folders the library actually lists.
+    pub fn shown_roots(&self) -> impl Iterator<Item = &Root> {
+        self.roots.iter().filter(|r| r.shown)
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -374,16 +503,9 @@ impl Config {
 
     /// Commands whose binding collides with another command's. Both sides are
     /// reported so the settings screen can flag the whole family.
-    ///
-    /// `Invoke` and `ToggleOverlay` share a key by design — they are two names
-    /// for the same global action — so they are exempt.
     pub fn binding_conflicts(&self) -> Vec<Command> {
-        let exempt = |c: &Command| matches!(c, Command::Invoke | Command::ToggleOverlay);
         let mut counts: BTreeMap<String, Vec<Command>> = BTreeMap::new();
         for (cmd, b) in &self.bindings {
-            if exempt(cmd) {
-                continue;
-            }
             if let Ok(spec) = crate::hotkey::HotkeySpec::parse(b) {
                 counts.entry(spec.normalised()).or_default().push(*cmd);
             }
@@ -465,6 +587,7 @@ mod tests {
         let loaded = Config::load(&p).unwrap();
         assert_eq!(loaded.config.preview_lines, 3);
         assert_eq!(loaded.config.bindings.len(), ALL_COMMANDS.len());
+        assert_eq!(loaded.config.roots, cfg.roots);
         assert!(loaded.warning.is_none());
     }
 
@@ -478,6 +601,65 @@ mod tests {
         // partial file rather than silently dropping user settings.
         assert_eq!(loaded.config.preview_lines, 4);
         assert_eq!(loaded.config.bindings.len(), ALL_COMMANDS.len());
+        assert_eq!(loaded.config.roots.len(), 1, "a config with no folders gets the default one");
+    }
+
+    #[test]
+    fn a_single_old_notes_dir_becomes_the_first_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.toml");
+        std::fs::write(&p, "notes_dir = \"/home/me/notes\"\n").unwrap();
+        let loaded = Config::load(&p).unwrap();
+        assert_eq!(loaded.config.roots.len(), 1);
+        assert_eq!(loaded.config.roots[0].path, PathBuf::from("/home/me/notes"));
+        assert!(loaded.config.roots[0].shown);
+    }
+
+    #[test]
+    fn roots_accept_a_bare_path_or_a_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.toml");
+        std::fs::write(
+            &p,
+            "roots = [\"/notes/a\", { path = \"/notes/b\", shown = false }]\n",
+        )
+        .unwrap();
+        let cfg = Config::load(&p).unwrap().config;
+        assert_eq!(cfg.roots.len(), 2);
+        assert!(cfg.roots[0].shown);
+        assert!(!cfg.roots[1].shown);
+        assert_eq!(cfg.shown_roots().count(), 1);
+        // A saved config is a table, and it round-trips.
+        cfg.save(&p).unwrap();
+        assert_eq!(Config::load(&p).unwrap().config.roots, cfg.roots);
+    }
+
+    #[test]
+    fn removing_a_command_does_not_lose_the_other_bindings() {
+        // D22 removed two commands. A strict map would fail the whole file and
+        // silently reset every binding the user had set.
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.toml");
+        std::fs::write(
+            &p,
+            "[bindings]\nsave = \"Ctrl+Shift+S\"\ntoggle_overlay = \"Ctrl+Alt+O\"\nshow_library = \"Alt+L\"\n",
+        )
+        .unwrap();
+        let loaded = Config::load(&p).unwrap();
+        assert!(loaded.warning.is_none(), "an unknown command is not an error");
+        assert_eq!(loaded.config.binding(Command::Save), "Ctrl+Shift+S");
+    }
+
+    #[test]
+    fn the_old_bare_chooser_keys_are_migrated_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.toml");
+        std::fs::write(&p, "[bindings]\nnew_note = \"A\"\nopen_library = \"B\"\nsave = \"Ctrl+Q\"\n").unwrap();
+        let cfg = Config::load(&p).unwrap().config;
+        assert_eq!(cfg.binding(Command::NewNote), "Alt+A");
+        assert_eq!(cfg.binding(Command::OpenLibrary), "Alt+B");
+        // A deliberate remap is not a default and must survive.
+        assert_eq!(cfg.binding(Command::Save), "Ctrl+Q");
     }
 
     #[test]
@@ -491,14 +673,9 @@ mod tests {
 
     #[test]
     fn no_conflicts_by_default() {
-        // Invoke and ToggleOverlay intentionally share a key.
         let cfg = Config::default();
-        let only_real = cfg
-            .binding_conflicts()
-            .into_iter()
-            .filter(|c| !matches!(c, Command::Invoke | Command::ToggleOverlay))
-            .collect::<Vec<_>>();
-        assert!(only_real.is_empty(), "unexpected conflicts: {only_real:?}");
+        let conflicts = cfg.binding_conflicts();
+        assert!(conflicts.is_empty(), "unexpected conflicts: {conflicts:?}");
     }
 
     #[test]

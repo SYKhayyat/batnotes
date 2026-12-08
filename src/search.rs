@@ -6,17 +6,32 @@ use std::time::Duration;
 
 use crate::model;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Hit {
+    /// The note's name: the file it lives in.
+    Name,
+    /// The first non-blank line of the body.
     Title,
-    Filename,
+    /// The body itself.
     Content,
+}
+
+impl Hit {
+    /// Where a hit ranks in the list. A name match is the most deliberate
+    /// thing a person can type; a body match is the broadest.
+    pub fn rank(self) -> u8 {
+        match self {
+            Hit::Name => 3,
+            Hit::Title => 2,
+            Hit::Content => 1,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct Match {
     pub id: String,
-    pub score: u8,
+    pub hit: Hit,
     /// Character offset of the match in the note body, when it was in the body.
     pub at: Option<usize>,
 }
@@ -27,6 +42,8 @@ pub struct Match {
 pub struct Doc {
     pub id: String,
     pub path: PathBuf,
+    /// The filename without `.txt`.
+    pub name: Arc<String>,
     pub content: Arc<String>,
     pub title: Arc<String>,
     pub direction: model::Direction,
@@ -35,26 +52,47 @@ pub struct Doc {
 impl Doc {
     pub fn new(id: String, path: PathBuf, content: String, direction: model::Direction) -> Doc {
         let title = model::title_of(&content);
-        Doc { id, path, content: Arc::new(content), title: Arc::new(title), direction }
+        let name = model::note_name(&path);
+        Doc {
+            id,
+            name: Arc::new(name),
+            path,
+            content: Arc::new(content),
+            title: Arc::new(title),
+            direction,
+        }
     }
 }
 
-/// Lowercase a string once, up front. Per-keystroke `to_lowercase()` over every
-/// note body is what blows the 150 ms budget at 10k notes.
+/// Lowercase the searchable parts of every note once, up front. Per-keystroke
+/// `to_lowercase()` over every note body is what blows the 150 ms budget at
+/// 10k notes.
+#[derive(Clone)]
+struct Lowered {
+    name: String,
+    title: String,
+    content: String,
+}
+
+impl Lowered {
+    fn of(d: &Doc) -> Lowered {
+        Lowered {
+            name: d.name.to_lowercase(),
+            title: d.title.to_lowercase(),
+            content: d.content.to_lowercase(),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Indexed {
     docs: Vec<Doc>,
-    lowered: Vec<(String, String)>, // (lowercased content, lowercased title)
+    lowered: Vec<Lowered>,
 }
 
 impl Indexed {
     pub fn build(docs: Vec<Doc>) -> Indexed {
-        let lowered = docs
-            .iter()
-            .map(|d| {
-                (d.content.to_lowercase(), d.title.to_lowercase())
-            })
-            .collect();
+        let lowered = docs.iter().map(Lowered::of).collect();
         Indexed { docs, lowered }
     }
 
@@ -66,7 +104,7 @@ impl Indexed {
     /// must not re-read and re-lowercase every other note on disk, which is
     /// what a full rebuild on each 700 ms autosave did.
     pub fn upsert(&mut self, doc: Doc) {
-        let lowered = (doc.content.to_lowercase(), doc.title.to_lowercase());
+        let lowered = Lowered::of(&doc);
         match self.docs.iter().position(|d| d.id == doc.id) {
             Some(i) => {
                 self.docs[i] = doc;
@@ -87,12 +125,24 @@ impl Indexed {
         self.docs.iter().map(|d| d.id.clone()).collect()
     }
 
+    /// Retire a note that no longer exists under this id — a deleted note, or
+    /// one that was renamed and is now known by its new path.
+    pub fn remove(&mut self, id: &str) {
+        if let Some(i) = self.docs.iter().position(|d| d.id == id) {
+            self.docs.remove(i);
+            self.lowered.remove(i);
+        }
+    }
+
     pub fn get(&self, id: &str) -> Option<&Doc> {
         self.docs.iter().find(|d| d.id == id)
     }
 
-    /// Title match outranks filename, which outranks body — the ranking both
-    /// prototypes implemented and the SRS asks for.
+    /// Name match outranks title, which outranks body.
+    ///
+    /// All three are what SRS F13 asks for, and all three are now meaningful:
+    /// a note's name is readable and chosen, so searching it finds the file a
+    /// person remembers (D7).
     pub fn search(&self, query: &str) -> Vec<Match> {
         let q = query.trim().to_lowercase();
         if q.is_empty() {
@@ -100,17 +150,19 @@ impl Indexed {
         }
         let mut hits = Vec::new();
         for (i, d) in self.docs.iter().enumerate() {
-            let (content, title) = &self.lowered[i];
-            let fname = d.path.file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
-            if title.contains(&q) {
-                hits.push(Match { id: d.id.clone(), score: 3, at: None });
-            } else if fname.contains(&q) {
-                hits.push(Match { id: d.id.clone(), score: 2, at: None });
-            } else if let Some(at) = content.find(&q) {
-                hits.push(Match { id: d.id.clone(), score: 1, at: Some(at) });
-            }
+            let l = &self.lowered[i];
+            let found = if l.name.contains(&q) {
+                Match { id: d.id.clone(), hit: Hit::Name, at: None }
+            } else if l.title.contains(&q) {
+                Match { id: d.id.clone(), hit: Hit::Title, at: None }
+            } else if let Some(at) = l.content.find(&q) {
+                Match { id: d.id.clone(), hit: Hit::Content, at: Some(at) }
+            } else {
+                continue;
+            };
+            hits.push(found);
         }
-        hits.sort_by(|a, b| b.score.cmp(&a.score));
+        hits.sort_by(|a, b| b.hit.rank().cmp(&a.hit.rank()));
         hits
     }
 
@@ -280,20 +332,30 @@ mod tests {
     }
 
     #[test]
-    fn title_beats_body() {
-        let i = idx(&[("a", "shopping list\nthe body mentions shabbat once"), ("b", "shabbat\nmore")]);
+    fn name_beats_title_beats_body() {
+        let i = idx(&[
+            ("shabbat", "shopping list\nthe body mentions shabbat once"),
+            ("b", "shabbat times\nmore"),
+            ("c", "unrelated\nshabbat mentioned in the body"),
+        ]);
         let hits = i.search("shabbat");
-        assert_eq!(hits[0].id, "b");
-        assert_eq!(hits[0].score, 3);
-        assert_eq!(hits[1].score, 1);
+        assert_eq!(hits[0].id, "shabbat");
+        assert_eq!(hits[0].hit, Hit::Name);
+        assert_eq!(hits[1].hit, Hit::Title);
+        assert_eq!(hits[2].hit, Hit::Content);
     }
 
     #[test]
-    fn filename_outranks_body() {
-        let i = idx(&[("shabbat-list", "unrelated"), ("x", "groceries\nshabbat")]);
-        let hits = i.search("shabbat");
-        assert_eq!(hits[0].id, "shabbat-list");
-        assert_eq!(hits[0].score, 2);
+    fn a_hebrew_name_is_searchable() {
+        let i = Indexed::build(vec![Doc::new(
+            "/n/רשימת-קניות.txt".into(),
+            PathBuf::from("/n/רשימת-קניות.txt"),
+            "רשימת קניות\nחלה".into(),
+            model::Direction::Rtl,
+        )]);
+        let hits = i.search("קניות");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].hit, Hit::Name, "the name is the first thing that matched");
     }
 
     #[test]
