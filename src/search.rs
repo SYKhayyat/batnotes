@@ -62,6 +62,23 @@ impl Indexed {
         self.docs.len()
     }
 
+    /// Replace one note in place, or put a new one first. Saving one note
+    /// must not re-read and re-lowercase every other note on disk, which is
+    /// what a full rebuild on each 700 ms autosave did.
+    pub fn upsert(&mut self, doc: Doc) {
+        let lowered = (doc.content.to_lowercase(), doc.title.to_lowercase());
+        match self.docs.iter().position(|d| d.id == doc.id) {
+            Some(i) => {
+                self.docs[i] = doc;
+                self.lowered[i] = lowered;
+            }
+            None => {
+                self.docs.insert(0, doc);
+                self.lowered.insert(0, lowered);
+            }
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.docs.is_empty()
     }
@@ -125,8 +142,17 @@ impl Indexed {
     pub fn snippet(&self, id: &str, at: usize, before: usize, after: usize) -> String {
         let Some(d) = self.get(id) else { return String::new() };
         let c = &d.content;
-        let lo = at.saturating_sub(before);
-        let hi = (at + after).min(c.len());
+        // Offsets are bytes; Hebrew is two bytes a letter, so a window edge
+        // can land mid-character. Snap both edges to char boundaries or the
+        // slice panics inside the GLib tick and takes the app down.
+        let mut lo = at.saturating_sub(before).min(c.len());
+        while !c.is_char_boundary(lo) {
+            lo -= 1;
+        }
+        let mut hi = (at + after).min(c.len());
+        while !c.is_char_boundary(hi) {
+            hi += 1;
+        }
         let mut s = String::new();
         if lo > 0 {
             s.push('…');
@@ -287,6 +313,26 @@ mod tests {
     fn case_insensitive() {
         let i = idx(&[("a", "Shopping LIST")]);
         assert_eq!(i.search("shopping").len(), 1);
+    }
+
+    #[test]
+    fn upsert_replaces_or_prepends() {
+        let mut i = idx(&[("a", "alpha"), ("b", "beta")]);
+        i.upsert(Doc::new("a".into(), PathBuf::from("/n/a.txt"), "gamma".into(), model::Direction::Ltr));
+        assert_eq!(i.search("gamma")[0].id, "a");
+        assert!(i.search("alpha").is_empty());
+        i.upsert(Doc::new("c".into(), PathBuf::from("/n/c.txt"), "delta".into(), model::Direction::Ltr));
+        assert_eq!(i.ids(), vec!["c", "a", "b"]);
+    }
+
+    #[test]
+    fn snippet_never_splits_a_hebrew_letter() {
+        let ix = idx(&[("h", "כותרת\nשלום עולם זה טקסט ארוך בעברית עם הרבה מילים")]);
+        for at in 0..60 {
+            for w in 0..9 {
+                let _ = ix.snippet("h", at, w, w);
+            }
+        }
     }
 
     #[test]

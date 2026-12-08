@@ -2078,7 +2078,23 @@ pub fn command_for_combo(
     })
 }
 
+/// True while the keyboard focus is somewhere text goes: the editor, the
+/// search box, a settings field.
+fn typing(ui: &Ui) -> bool {
+    use gtk4::prelude::*;
+    gtk4::prelude::GtkWindowExt::focus(&ui.window).is_some_and(|w| {
+        w.is::<gtk4::TextView>() || w.is::<gtk4::Text>() || w.dynamic_cast_ref::<gtk4::Editable>().is_some()
+    })
+}
+
 fn action_for(ui: &Ui, combo: &str) -> Option<Action> {
+    // A binding with no modifier ("A", "B", "Slash", "Delete") is a letter
+    // the user is typing whenever a text field has focus. Firing it there
+    // turned every "a" typed into a note into New Note. Bare keys only act
+    // as commands outside text; Escape is the one exception.
+    if !combo.contains('+') && combo != "Escape" && typing(ui) {
+        return None;
+    }
     let app = ui.app.borrow();
     let cmd = command_for_combo(&app.config.bindings, combo)?;
     let has_selection = app.view == View::Library && !app.rows.is_empty();

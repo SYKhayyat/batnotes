@@ -10,8 +10,8 @@ pub mod gtk;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 /// The overlay is always either *capturing* or *reviewing*.
 ///
-/// There is no "chooser" view on purpose: pressing the hotkey must land the
-/// caret in an empty note, not in a menu asking what to do next.
+/// Invoke lands on `Chooser` (new note or the list, one key each); the notes
+/// hotkey goes straight to `Library`.
 pub enum View {
     Chooser,
     Editor,
@@ -132,6 +132,18 @@ pub fn pretty_key(k: &str) -> String {
 ///
 /// Codes are the standard Linux evdev values.
 /// GTK hands us the X11 keycode; Linux tables are written in evdev terms.
+/// Key name from the hardware code, which survives a layout switch (Ctrl+S
+/// under a Hebrew layout arrives as `hebrew_dalet`). Only Linux reports X11
+/// keycodes; macOS and Windows hardware codes are a different numbering
+/// entirely, so there the keysym is the only honest source.
+fn hardware_name(keycode: u32) -> Option<&'static str> {
+    if cfg!(target_os = "linux") {
+        key_name_from_keycode(x11_to_evdev(keycode))
+    } else {
+        None
+    }
+}
+
 pub fn x11_to_evdev(code: u32) -> u32 {
     code.saturating_sub(8)
 }
@@ -346,7 +358,7 @@ pub fn combo_from(
     // GTK reports the X11 keycode. On Linux that is the evdev code plus
     // eight, and reading it as raw evdev shifted every key by eight: `a`
     // resolved to `L` and Escape matched nothing at all.
-    let name = match key_name_from_keycode(x11_to_evdev(keycode)) {
+    let name = match hardware_name(keycode) {
         Some(n) => n.to_string(),
         None => key_name(key)?,
     };
@@ -360,7 +372,10 @@ pub fn combo_from(
     if state.contains(ModifierType::SHIFT_MASK) {
         mods.push("Shift");
     }
-    if state.contains(ModifierType::SUPER_MASK) {
+    // macOS reports Command as META; it is the platform's Super.
+    if state.contains(ModifierType::SUPER_MASK)
+        || (cfg!(target_os = "macos") && state.contains(ModifierType::META_MASK))
+    {
         mods.push("Super");
     }
     // A bare modifier press is not a binding. Escape and friends are, so this
@@ -369,7 +384,7 @@ pub fn combo_from(
     // Modifier keys arrive under several spellings depending on layout —
     // Shift_L, but also ISO_Level3_Shift for AltGr. Identifying them by
     // hardware code covers every spelling at once.
-    if is_modifier_keycode(x11_to_evdev(keycode)) {
+    if cfg!(target_os = "linux") && is_modifier_keycode(x11_to_evdev(keycode)) {
         return None;
     }
     if matches!(

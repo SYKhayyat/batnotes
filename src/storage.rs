@@ -173,12 +173,23 @@ impl Storage {
 
     // ---- order manifest -------------------------------------------------
 
+    /// The order lives with the notes it orders. It used to sit in the notes
+    /// dir's *parent*, so pointing `notes_dir` at ~/Documents/notes dropped a
+    /// stray order.toml into ~/Documents, and syncing the notes folder to
+    /// another machine lost the order.
     pub fn manifest_path(&self) -> PathBuf {
+        self.notes_dir.join(".order.toml")
+    }
+
+    fn legacy_manifest_path(&self) -> PathBuf {
         self.config_dir.join("order.toml")
     }
 
     pub fn load_manifest(&self) -> Result<OrderManifest> {
-        let path = self.manifest_path();
+        let mut path = self.manifest_path();
+        if !path.exists() {
+            path = self.legacy_manifest_path();
+        }
         if !path.exists() {
             return Ok(OrderManifest::default());
         }
