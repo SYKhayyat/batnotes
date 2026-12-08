@@ -86,6 +86,38 @@ with its Keys-tab row and registration) is removed: two registrations are twice
 the chance one silently fails. `--show-notes` stays as a plain CLI entry point,
 so anyone who wants a second key can bind it in their desktop.
 
+### D22 — The shipped key set gets audited (open, do not implement yet)
+D4 settled only the two chooser keys. The other thirteen shipped bindings have
+never been reviewed as a set, and D4 creates a collision on its own: `Alt+B` is
+already `ShowLibrary`, so conforming gives two commands one key.
+`OpenLibrary` and `ShowLibrary` differ only in which view you are standing in —
+one of them should go.
+
+The audit, to be done as part of Phase 1 rather than guessed at now:
+
+- **Collapse** `OpenLibrary`/`ShowLibrary` into one command with one key.
+- **Sweep all fifteen** for anything that collides, that cannot fire in the view
+  where it is advertised, or that no user would guess.
+- **Every command has a key**, and that key is shown on the control that performs
+  it and in the hint bar.
+- Nothing gets bound to a bare letter where a text field could be focused.
+
+Verdict to be recorded by amending this file, not by silently changing defaults.
+
+### D23 — Keyboard-first is a standing rule
+Not a feature, a gate: **a feature without a key binding is not finished.**
+Concretely, for everything above and everything after:
+
+- Every action is reachable from the keyboard; the mouse is always an alternative,
+  never the only route (SRS 5.3).
+- Every button carries its key as a chip, and the hint bar lists only what the
+  buttons cannot say.
+- Focus lands somewhere usable on every view change — the caret in the editor,
+  the list in the library, the query in search — and never on nothing.
+- The list is fully drivable: arrows move, `Enter` opens, `Delete` deletes,
+  `Alt+↑/↓` reorders, one key jumps to search, one to rename.
+- Opening, capturing, saving and closing never require leaving the home row.
+
 ---
 
 ## Files and storage
@@ -186,7 +218,8 @@ they are what made the last round of bugs findable.
    `Ctrl+R` focuses it; rows show name over title; search gains name hits.
 2. **Many folders** — D6. Roots, path ids, per-root order, merged list with
    folder labels, add/remove/show in Settings → Storage.
-3. **Keys and desktops** — D4, D9, D14, D15, D16, D17.
+3. **Keys and desktops** — D4, D9, D14, D15, D16, D17, and the D22 audit (which
+   is really part of phase 1, since it changes what the chooser's keys mean).
 4. **Ship quality** — D3, D5, D8, D18, D20, plus the SRS amendment section
    (F4, F13, F15, F19, 5.1) and this file's links from `README`.
 5. **Verification that needs a desktop I do not have** — D13 and D14 in a
