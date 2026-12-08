@@ -221,7 +221,8 @@ impl Backend {
     pub fn label(self) -> &'static str {
         match self {
             Backend::Portal => "XDG portal",
-            Backend::X11 => "X11 XGrabKey",
+            Backend::X11 if cfg!(target_os = "linux") => "X11 XGrabKey",
+            Backend::X11 => "native",
             Backend::DesktopShortcut => "desktop shortcut",
             Backend::None => "none",
         }
@@ -262,6 +263,7 @@ pub fn start(invoke: HotkeySpec, notes: HotkeySpec, use_portal: bool) -> Service
     // call segfaults xdg-desktop-portal, taking the desktop's file chooser,
     // screenshot and global-shortcut plumbing down with it. That is far too
     // expensive to pay on every launch, so it is never probed implicitly.
+    #[cfg(target_os = "linux")]
     if use_portal && !portal_marked_unusable() {
         if let Some(status) = spawn_portal(tx.clone(), &invoke) {
             log(&status, &invoke);
@@ -274,14 +276,12 @@ pub fn start(invoke: HotkeySpec, notes: HotkeySpec, use_portal: bool) -> Service
         log(&status, &invoke);
         return Service { rx, status };
     }
-    if let Some(status) = spawn_x11(tx.clone(), &invoke) {
-        log(&status, &invoke);
-        return Service { rx, status };
-    }
     // Last resort: hand the binding to the desktop's own shortcut system, and
     // then check whether it actually took. Writing kglobalshortcutsrc is not
     // the same as the daemon having read it, and claiming otherwise is the bug
     // that started all of this.
+    #[cfg(not(target_os = "linux"))]
+    let _ = (use_portal, &notes);
     let status = match install_desktop_shortcut(&invoke, &notes) {
         Ok(()) => {
             let live = kde_component_registered();
@@ -323,6 +323,7 @@ fn log(status: &Status, invoke: &HotkeySpec) {
 
 /// How long to wait for the portal before declaring it unusable. Some
 /// implementations open a configuration dialog here and never answer.
+#[cfg(target_os = "linux")]
 const PORTAL_TIMEOUT: Duration = Duration::from_secs(4);
 
 fn portal_state_dir() -> PathBuf {
@@ -354,6 +355,7 @@ pub fn forget_portal_failure() {
     let _ = std::fs::remove_file(portal_marker());
 }
 
+#[cfg(target_os = "linux")]
 fn spawn_portal(tx: Sender<()>, invoke: &HotkeySpec) -> Option<Status> {
     let trigger = invoke.to_portal_trigger();
 
@@ -403,12 +405,14 @@ fn spawn_portal(tx: Sender<()>, invoke: &HotkeySpec) -> Option<Status> {
     })
 }
 
+#[cfg(target_os = "linux")]
 struct Portal {
     conn: zbus::blocking::connection::Connection,
     _session: zvariant::OwnedObjectPath,
     trigger_description: Option<String>,
 }
 
+#[cfg(target_os = "linux")]
 impl Portal {
     /// Block on the Activated signal, firing `probe` once per press.
     fn run_activations(self, probe: Arc<Probe>) {
@@ -437,6 +441,7 @@ impl Portal {
 }
 
 
+#[cfg(target_os = "linux")]
 fn handshake(trigger: &str) -> Result<Portal> {
     use std::collections::HashMap;
     use zbus::blocking::{connection::Connection, Proxy};
@@ -491,6 +496,7 @@ fn handshake(trigger: &str) -> Result<Portal> {
     })
 }
 
+#[cfg(target_os = "linux")]
 fn await_response(
     conn: &zbus::blocking::connection::Connection,
     request: &zvariant::OwnedObjectPath,
@@ -507,6 +513,7 @@ fn await_response(
     Ok(results)
 }
 
+#[cfg(target_os = "linux")]
 fn session_handle_from(v: &zvariant::OwnedValue) -> Option<zvariant::OwnedObjectPath> {
     use zvariant::{OwnedValue, Str};
     OwnedValue::try_clone(v)
@@ -517,6 +524,7 @@ fn session_handle_from(v: &zvariant::OwnedValue) -> Option<zvariant::OwnedObject
 }
 
 /// Pull `trigger_description` out of the BindShortcuts response.
+#[cfg(target_os = "linux")]
 fn trigger_description(results: &std::collections::HashMap<String, zvariant::OwnedValue>) -> Option<String> {
     use zvariant::Value;
     let raw = results.get("shortcuts")?;
@@ -595,7 +603,11 @@ fn spawn_x11(tx: Sender<()>, invoke: &HotkeySpec) -> Option<Status> {
     Some(Status {
         backend: Backend::X11,
         trigger_confirmed: true,
-        detail: "XGrabKey — only fires while an X11 client has focus".into(),
+        detail: if cfg!(target_os = "linux") {
+            "XGrabKey — only fires while an X11 client has focus".into()
+        } else {
+            "system hotkey".into()
+        },
     })
 }
 
@@ -605,6 +617,14 @@ fn spawn_x11(tx: Sender<()>, invoke: &HotkeySpec) -> Option<Status> {
 /// session, and a grab on the XWayland root window never sees keystrokes typed
 /// into a native Wayland client. The session type is the honest test, and
 /// without it this backend would claim success while being unable to fire.
+#[cfg(not(target_os = "linux"))]
+fn x11_available() -> bool {
+    // global-hotkey uses RegisterHotKey on Windows and Carbon on macOS:
+    // always available, no display server to second-guess.
+    true
+}
+
+#[cfg(target_os = "linux")]
 fn x11_available() -> bool {
     if std::env::var_os("WAYLAND_DISPLAY").is_some() {
         return false;
@@ -705,6 +725,7 @@ pub const DESKTOP_FILE: &str = "batnotes.desktop";
 
 /// Has the shortcut daemon actually registered our component? This is the
 /// difference between "the file is written" and "the key works".
+#[cfg(target_os = "linux")]
 fn kde_component_registered() -> bool {
     use zbus::blocking::connection::Connection;
     let Ok(conn) = Connection::session() else { return false };
@@ -737,6 +758,7 @@ const KDESKTOP_UUID: &str = "b4a7notes000000000000000000000001";
 /// reads; the shortcut is then owned by the compositor, which is the only
 /// approach guaranteed to receive keys on Wayland regardless of which toolkit
 /// the focused client uses.
+#[cfg(target_os = "linux")]
 pub fn install_desktop_shortcut(spec: &HotkeySpec, notes: &HotkeySpec) -> Result<()> {
     let exe = std::env::current_exe()?;
     let capture = format!("{} --show", exe.display());
@@ -768,6 +790,17 @@ pub fn install_desktop_shortcut(spec: &HotkeySpec, notes: &HotkeySpec) -> Result
     Ok(())
 }
 
+#[cfg(not(target_os = "linux"))]
+fn kde_component_registered() -> bool {
+    false
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn install_desktop_shortcut(_spec: &HotkeySpec, _notes: &HotkeySpec) -> Result<()> {
+    Err(anyhow!("desktop shortcuts are only written on Linux; the native hotkey is used instead"))
+}
+
+#[cfg(target_os = "linux")]
 fn install_kde_shortcut(spec: &HotkeySpec, notes: &HotkeySpec) -> Result<()> {
     let path = dirs::config_dir()
         .ok_or_else(|| anyhow!("no XDG config dir"))?
@@ -823,17 +856,60 @@ fn install_kde_shortcut(spec: &HotkeySpec, notes: &HotkeySpec) -> Result<()> {
     Ok(())
 }
 
+/// The single-instance channel. A Unix socket where there is one; loopback
+/// TCP on Windows, which std gives no AF_UNIX for.
+#[cfg(unix)]
+pub type Listener = std::os::unix::net::UnixListener;
+#[cfg(not(unix))]
+pub type Listener = std::net::TcpListener;
+
+#[cfg(unix)]
+type Stream = std::os::unix::net::UnixStream;
+#[cfg(not(unix))]
+type Stream = std::net::TcpStream;
+
 /// Where the single-instance socket lives.
+#[cfg(unix)]
 pub fn socket_path() -> PathBuf {
     dirs::runtime_dir()
         .unwrap_or_else(std::env::temp_dir)
         .join("batnotes.sock")
 }
 
+#[cfg(not(unix))]
+const LOOPBACK: &str = "127.0.0.1:47613";
+
+fn connect() -> std::io::Result<Stream> {
+    #[cfg(unix)]
+    return Stream::connect(socket_path());
+    #[cfg(not(unix))]
+    return Stream::connect(LOOPBACK);
+}
+
+fn bind() -> Result<Listener> {
+    #[cfg(unix)]
+    {
+        let path = socket_path();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        // A socket left behind by a crashed run would block the bind; remove
+        // it only if nobody is actually answering.
+        if std::fs::metadata(&path).is_ok() && !instance_running() {
+            let _ = std::fs::remove_file(&path);
+        }
+        Ok(Listener::bind(&path)?)
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(Listener::bind(LOOPBACK)?)
+    }
+}
+
 /// Is another instance listening? This must have no side effects — probing by
 /// writing "show" makes the overlay toggle open and straight back shut.
 pub fn instance_running() -> bool {
-    std::os::unix::net::UnixStream::connect(&socket_path()).is_ok()
+    connect().is_ok()
 }
 
 /// Ask an already-running instance to show its overlay.
@@ -843,23 +919,13 @@ pub fn send_show_request(kind: ShowRequest) -> bool {
         ShowRequest::Toggle => b"show\n".as_slice(),
         ShowRequest::Library => b"library\n".as_slice(),
     };
-    match std::os::unix::net::UnixStream::connect(&socket_path()) {
+    match connect() {
         Ok(mut s) => s.write_all(payload).is_ok(),
         Err(_) => false,
     }
 }
 
-pub fn serve_single_instance() -> Result<Option<std::os::unix::net::UnixListener>> {
-    use std::os::unix::net::UnixListener;
-    let path = socket_path();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    // A socket left behind by a crashed run would block the bind; remove it
-    // only if nobody is actually answering.
-    if std::fs::metadata(&path).is_ok() && !instance_running() {
-        let _ = std::fs::remove_file(&path);
-    }
+pub fn serve_single_instance() -> Result<Option<Listener>> {
     if instance_running() {
         // Only signal once, and only because we are genuinely the second
         // instance. `--show-notes` goes straight to the list; `--show` is the
@@ -872,15 +938,15 @@ pub fn serve_single_instance() -> Result<Option<std::os::unix::net::UnixListener
         send_show_request(kind);
         return Ok(None);
     }
-    let listener = UnixListener::bind(&path)?;
+    let listener = bind()?;
     // Non-blocking so the UI thread can poll it without stalling a frame.
     listener.set_nonblocking(true)?;
     Ok(Some(listener))
 }
 
-static LISTENER: OnceLock<Mutex<std::os::unix::net::UnixListener>> = OnceLock::new();
+static LISTENER: OnceLock<Mutex<Listener>> = OnceLock::new();
 
-pub fn publish_listener(l: std::os::unix::net::UnixListener) {
+pub fn publish_listener(l: Listener) {
     let _ = LISTENER.set(Mutex::new(l));
 }
 

@@ -19,11 +19,15 @@ dirs = "5"
 chrono = { version = "0.4", features = ["serde"] }
 tempfile = "3"
 anyhow = "1"
+gtk4 = { version = "0.11", features = ["v4_10"] }
+
+# The XDG portal, KWin scripting and the X11 probe exist only on Linux. macOS
+# and Windows get their global hotkey from global-hotkey's native backend.
+[target.'cfg(target_os = "linux")'.dependencies]
 zbus = { version = "4", default-features = false, features = ["blocking", "async-io"] }
 zvariant = "4"
 zbus_names = "3"
 x11-dl = "2"
-gtk4 = { version = "0.11", features = ["v4_10"] }
 
 [dev-dependencies]
 tempfile = "3"

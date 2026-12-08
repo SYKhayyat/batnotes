@@ -10,8 +10,8 @@ pub mod gtk;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 /// The overlay is always either *capturing* or *reviewing*.
 ///
-/// There is no "chooser" view on purpose: pressing the hotkey must land the
-/// caret in an empty note, not in a menu asking what to do next.
+/// Invoke lands on `Chooser` (new note or the list, one key each); the notes
+/// hotkey goes straight to `Library`.
 pub enum View {
     Chooser,
     Editor,
@@ -132,6 +132,76 @@ pub fn pretty_key(k: &str) -> String {
 ///
 /// Codes are the standard Linux evdev values.
 /// GTK hands us the X11 keycode; Linux tables are written in evdev terms.
+/// Key name from the hardware code, which survives a layout switch (Ctrl+S
+/// under a Hebrew layout arrives as `hebrew_dalet`). Only Linux reports X11
+/// keycodes; macOS and Windows hardware codes are a different numbering
+/// entirely, so there the keysym is the only honest source.
+///
+/// GDK's hardware keycode means something different on each backend: an X11
+/// keycode on Linux, a Win32 virtual-key code on Windows, a `kVK_*` code on
+/// macOS. All three name the physical key, which is what keeps Ctrl+S working
+/// under a Hebrew layout.
+#[cfg(target_os = "linux")]
+fn hardware_name(keycode: u32) -> Option<&'static str> {
+    key_name_from_keycode(x11_to_evdev(keycode))
+}
+
+#[cfg(target_os = "windows")]
+fn hardware_name(keycode: u32) -> Option<&'static str> {
+    const LETTERS: [&str; 26] = [
+        "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q",
+        "R", "S", "T", "U", "V", "W", "X", "Y", "Z",
+    ];
+    const DIGITS: [&str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
+    Some(match keycode {
+        0x41..=0x5A => LETTERS[(keycode - 0x41) as usize],
+        0x30..=0x39 => DIGITS[(keycode - 0x30) as usize],
+        0xBA => "Semicolon",
+        0xBB => "Equal",
+        0xBC => "Comma",
+        0xBD => "Minus",
+        0xBE => "Period",
+        0xBF => "Slash",
+        0xC0 => "Grave",
+        0xDB => "BracketLeft",
+        0xDC => "Backslash",
+        0xDD => "BracketRight",
+        0xDE => "Apostrophe",
+        _ => return None,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn hardware_name(keycode: u32) -> Option<&'static str> {
+    // Carbon's kVK_ANSI_* codes: positional, unrelated to the active layout.
+    Some(match keycode {
+        0x00 => "A", 0x01 => "S", 0x02 => "D", 0x03 => "F", 0x04 => "H", 0x05 => "G",
+        0x06 => "Z", 0x07 => "X", 0x08 => "C", 0x09 => "V", 0x0B => "B", 0x0C => "Q",
+        0x0D => "W", 0x0E => "E", 0x0F => "R", 0x10 => "Y", 0x11 => "T", 0x12 => "1",
+        0x13 => "2", 0x14 => "3", 0x15 => "4", 0x16 => "6", 0x17 => "5", 0x18 => "Equal",
+        0x19 => "9", 0x1A => "7", 0x1B => "Minus", 0x1C => "8", 0x1D => "0", 0x1E => "BracketRight",
+        0x1F => "O", 0x20 => "U", 0x21 => "BracketLeft", 0x22 => "I", 0x23 => "P", 0x25 => "L",
+        0x26 => "J", 0x27 => "Apostrophe", 0x28 => "K", 0x29 => "Semicolon", 0x2A => "Backslash", 0x2B => "Comma",
+        0x2C => "Slash", 0x2D => "N", 0x2E => "M", 0x2F => "Period", 0x32 => "Grave",
+        _ => return None,
+    })
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+fn hardware_name(_keycode: u32) -> Option<&'static str> {
+    None
+}
+
+/// The hardware keycode of the S key on this platform, for tests.
+#[cfg(test)]
+const S_KEYCODE: u32 = if cfg!(target_os = "windows") {
+    0x53
+} else if cfg!(target_os = "macos") {
+    0x01
+} else {
+    31 + 8
+};
+
 pub fn x11_to_evdev(code: u32) -> u32 {
     code.saturating_sub(8)
 }
@@ -182,6 +252,8 @@ pub fn evdev_code_for(name: &str) -> Option<u32> {
         return Some(71 + i as u32);
     }
     Some(match name {
+        "F11" => 87,
+        "F12" => 88,
         "Escape" => 1,
         "Minus" => 12,
         "Equal" => 13,
@@ -244,23 +316,10 @@ pub fn key_name_from_keycode(code: u32) -> Option<&'static str> {
         57 => "Space",
         59..=68 => return Some(FUNCTION[(code - 59) as usize]),
         71..=74 => return Some(NUMPAD[(code - 71) as usize]),
-        75 => "Insert",
-        76 => "End",
-        77 => "Down",
-        78 => "PageDown",
-        79 => "Left",
-        82 => "Home",
-        83 => "Up",
-        84 => "PageUp",
-        85 => "Right",
-        87 => "Insert",
-        88 => "End",
-        89 => "Down",
-        90 => "PageDown",
-        91 => "Left",
-        92 => "Up",
-        93 => "PageUp",
-        94 => "Right",
+        // 75..=94 are the rest of the keypad and the ISO extras, not the
+        // navigation cluster; naming them Insert/End made F11 read as Insert.
+        87 => "F11",
+        88 => "F12",
         102 => "Home",
         103 => "Up",
         104 => "PageUp",
@@ -285,7 +344,7 @@ const LETTERS_DIGITS: [&str; 10] = ["1", "2", "3", "4", "5", "6", "7", "8", "9",
 const FUNCTION: [&str; 10] = [
     "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10",
 ];
-const NUMPAD: [&str; 4] = ["Numpad7", "Numpad8", "Numpad9", "NumpadAdd"];
+const NUMPAD: [&str; 4] = ["Numpad7", "Numpad8", "Numpad9", "NumpadSubtract"];
 
 /// Canonical key name for a keyval, in our binding syntax.
 pub fn key_name(key: &gtk4::gdk::Key) -> Option<String> {
@@ -346,7 +405,7 @@ pub fn combo_from(
     // GTK reports the X11 keycode. On Linux that is the evdev code plus
     // eight, and reading it as raw evdev shifted every key by eight: `a`
     // resolved to `L` and Escape matched nothing at all.
-    let name = match key_name_from_keycode(x11_to_evdev(keycode)) {
+    let name = match hardware_name(keycode) {
         Some(n) => n.to_string(),
         None => key_name(key)?,
     };
@@ -360,7 +419,10 @@ pub fn combo_from(
     if state.contains(ModifierType::SHIFT_MASK) {
         mods.push("Shift");
     }
-    if state.contains(ModifierType::SUPER_MASK) {
+    // macOS reports Command as META; it is the platform's Super.
+    if state.contains(ModifierType::SUPER_MASK)
+        || (cfg!(target_os = "macos") && state.contains(ModifierType::META_MASK))
+    {
         mods.push("Super");
     }
     // A bare modifier press is not a binding. Escape and friends are, so this
@@ -369,7 +431,7 @@ pub fn combo_from(
     // Modifier keys arrive under several spellings depending on layout —
     // Shift_L, but also ISO_Level3_Shift for AltGr. Identifying them by
     // hardware code covers every spelling at once.
-    if is_modifier_keycode(x11_to_evdev(keycode)) {
+    if cfg!(target_os = "linux") && is_modifier_keycode(x11_to_evdev(keycode)) {
         return None;
     }
     if matches!(
@@ -410,9 +472,20 @@ mod tests {
         // X11 keycode for S is 39 (evdev 31 + 8). Passing the raw evdev code
         // used to resolve to a different letter entirely, which is how `A`
         // became `L` and Escape matched nothing.
-        assert_eq!(combo_from(&Key::s, 39, &m).as_deref(), Some("S"));
+        assert_eq!(combo_from(&Key::s, S_KEYCODE, &m).as_deref(), Some("S"));
         let ctrl = ModifierType::CONTROL_MASK;
-        assert_eq!(combo_from(&Key::s, 39, &ctrl).as_deref(), Some("Ctrl+S"));
+        assert_eq!(combo_from(&Key::s, S_KEYCODE, &ctrl).as_deref(), Some("Ctrl+S"));
+    }
+
+    /// A key's hardware code on this platform: X11 keycode, Win32 VK, or kVK.
+    fn hw(x11: u32, win: u32, mac: u32) -> u32 {
+        if cfg!(target_os = "windows") {
+            win
+        } else if cfg!(target_os = "macos") {
+            mac
+        } else {
+            x11
+        }
     }
 
     #[test]
@@ -420,13 +493,16 @@ mod tests {
         // With the Hebrew layout, GTK reports the S key as hebrew_dalet. A
         // shortcut must still be Ctrl+S, because that is the physical key.
         let ctrl = ModifierType::CONTROL_MASK;
-        let combo = combo_from(&Key::hebrew_dalet, 31 + 8, &ctrl);
+        let combo = combo_from(&Key::hebrew_dalet, S_KEYCODE, &ctrl);
         assert_eq!(combo.as_deref(), Some("Ctrl+S"));
     }
 
     #[test]
     fn keycode_table_matches_the_evdev_layout() {
         assert_eq!(key_name_from_keycode(30), Some("A"));
+        assert_eq!(key_name_from_keycode(87), Some("F11"));
+        assert_eq!(key_name_from_keycode(110), Some("Insert"));
+        assert_eq!(evdev_code_for("F12"), Some(88));
         assert_eq!(key_name_from_keycode(31), Some("S"));
         assert_eq!(key_name_from_keycode(44), Some("Z"));
         assert_eq!(key_name_from_keycode(57), Some("Space"));
@@ -442,7 +518,7 @@ mod tests {
         let m = ModifierType::empty();
         // A bare letter must resolve to the binding's spelling, case
         // included, or New note ("A") and Back never fire.
-        let a = combo_from(&Key::a, 38, &ModifierType::empty());
+        let a = combo_from(&Key::a, hw(38, 0x41, 0x00), &ModifierType::empty());
         assert_eq!(a.as_deref(), Some("A"));
         assert_eq!(
             crate::hotkey::HotkeySpec::parse(a.as_deref().unwrap())
@@ -454,15 +530,15 @@ mod tests {
             "pressing A must match the New note binding"
         );
 
-        assert_eq!(combo_from(&Key::space, 65, &m).as_deref(), Some("Space"));
-        assert_eq!(combo_from(&Key::Escape, 9, &m).as_deref(), Some("Escape"));
+        assert_eq!(combo_from(&Key::space, hw(65, 0x20, 0x31), &m).as_deref(), Some("Space"));
+        assert_eq!(combo_from(&Key::Escape, hw(9, 0x1B, 0x35), &m).as_deref(), Some("Escape"));
         // evdev 51 is comma, 103 is Up.
         assert_eq!(
-            combo_from(&Key::comma, 59, &ModifierType::ALT_MASK).as_deref(),
+            combo_from(&Key::comma, hw(59, 0xBC, 0x2B), &ModifierType::ALT_MASK).as_deref(),
             Some("Alt+Comma")
         );
         assert_eq!(
-            combo_from(&Key::Up, 111, &ModifierType::ALT_MASK).as_deref(),
+            combo_from(&Key::Up, hw(111, 0x26, 0x7E), &ModifierType::ALT_MASK).as_deref(),
             Some("Alt+Up")
         );
     }

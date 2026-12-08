@@ -8,9 +8,7 @@ use batnotes::ui::gtk;
 use gtk4::glib;
 
 // Keep the UI alive for the life of the process. The overlay outlives having
-// no visible window, so the window is created once and only ever hidden. A
-// GTK `Application` would tie the process lifetime to window destruction,
-// which is the opposite of what a daemon needs.
+// no visible window, so the window is created once and only ever hidden.
 thread_local! {
     static UI: std::cell::RefCell<Option<std::rc::Rc<gtk::Ui>>> =
         const { std::cell::RefCell::new(None) };
@@ -18,7 +16,6 @@ thread_local! {
 
 fn main() -> Result<()> {
     platform::install_panic_log();
-    platform::prepare();
 
     // Single instance. A second `batnotes --show` — which is what the desktop
     // shortcut launches — hands the request to the running daemon and exits.
@@ -56,13 +53,9 @@ fn main() -> Result<()> {
         eprintln!("batnotes: glib main loop running, tick scheduled");
     }
 
-    // Pump the *default* main context, because that is where
-    // `timeout_add_local` and GTK's own sources are registered. Running a
-    // separate `MainLoop` leaves the default context untouched, so no timeout
-    // ever fires and the overlay is never shown.
-    let ctx = glib::MainContext::default();
-    loop {
-        ctx.iteration(false);
-        std::thread::sleep(Duration::from_millis(8));
-    }
+    // `MainLoop::new(None, ..)` runs the default context, where GTK and the
+    // tick live, and blocks in poll() between events instead of waking every
+    // 8 ms to spin.
+    glib::MainLoop::new(None, false).run();
+    Ok(())
 }

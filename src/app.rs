@@ -271,11 +271,8 @@ impl App {
 
     // ---- visibility --------------------------------------------------
 
-    /// Invoke goes straight into an empty editor.
-    ///
-    /// There is deliberately no chooser on the hot path. Asking "new note or
-    /// Open on the chooser. The hotkey has to mean one thing, and "capture"
-    /// is not it — half the time the intent is "what did I write down?".
+    /// Invoke lands on the chooser (SRS: capture or review, one key each).
+    /// The notes hotkey skips it and goes straight to the list.
     pub fn show(&mut self) {
         self.visible = true;
         self.closing = false;
@@ -450,8 +447,6 @@ impl App {
                 self.toast("Empty draft discarded");
                 if close {
                     self.hide();
-                } else {
-                    self.hide();
                 }
             } else {
                 self.toast("Write something first, or cancel to discard");
@@ -478,10 +473,18 @@ impl App {
                 self.ed_id = Some(n.id.clone());
                 self.ed_is_new = false;
                 if !self.order.contains(&n.id) {
-                    self.order.insert(0, n.id);
+                    self.order.insert(0, n.id.clone());
                     let _ = self.storage.write_order(&self.order);
                 }
-                self.refresh();
+                // Update the one note we just wrote; the rest of the index is
+                // still true.
+                let old_len = self.index.get(&n.id).map(|d| d.content.len() as u64).unwrap_or(0);
+                let mut index = (*self.index).clone();
+                index.upsert(Doc::new(n.id.clone(), n.path.clone(), self.ed_text.clone(), self.ed_dir));
+                self.total_bytes = self.total_bytes.saturating_sub(old_len) + self.ed_text.len() as u64;
+                self.index = Arc::new(index);
+                self.searcher.rebuild(self.index.clone());
+                self.resync_rows();
                 self.toast(if close { "Saved" } else { "Saved · still open" });
                 if close {
                     self.hide();
@@ -582,6 +585,11 @@ impl App {
                     // Persist, but stay open: we are stepping up a level,
                     // not shutting down.
                     self.save_quiet(false);
+                    // A failed save must not throw the text away: stay in
+                    // the editor with the error showing.
+                    if self.storage_error.is_some() && self.dirty() {
+                        return;
+                    }
                     self.view = self.ed_return;
                     self.ed_id = None;
                     self.ed_text.clear();
