@@ -472,9 +472,20 @@ mod tests {
         // X11 keycode for S is 39 (evdev 31 + 8). Passing the raw evdev code
         // used to resolve to a different letter entirely, which is how `A`
         // became `L` and Escape matched nothing.
-        assert_eq!(combo_from(&Key::s, 39, &m).as_deref(), Some("S"));
+        assert_eq!(combo_from(&Key::s, S_KEYCODE, &m).as_deref(), Some("S"));
         let ctrl = ModifierType::CONTROL_MASK;
-        assert_eq!(combo_from(&Key::s, 39, &ctrl).as_deref(), Some("Ctrl+S"));
+        assert_eq!(combo_from(&Key::s, S_KEYCODE, &ctrl).as_deref(), Some("Ctrl+S"));
+    }
+
+    /// A key's hardware code on this platform: X11 keycode, Win32 VK, or kVK.
+    fn hw(x11: u32, win: u32, mac: u32) -> u32 {
+        if cfg!(target_os = "windows") {
+            win
+        } else if cfg!(target_os = "macos") {
+            mac
+        } else {
+            x11
+        }
     }
 
     #[test]
@@ -507,7 +518,7 @@ mod tests {
         let m = ModifierType::empty();
         // A bare letter must resolve to the binding's spelling, case
         // included, or New note ("A") and Back never fire.
-        let a = combo_from(&Key::a, 38, &ModifierType::empty());
+        let a = combo_from(&Key::a, hw(38, 0x41, 0x00), &ModifierType::empty());
         assert_eq!(a.as_deref(), Some("A"));
         assert_eq!(
             crate::hotkey::HotkeySpec::parse(a.as_deref().unwrap())
@@ -519,15 +530,15 @@ mod tests {
             "pressing A must match the New note binding"
         );
 
-        assert_eq!(combo_from(&Key::space, 65, &m).as_deref(), Some("Space"));
-        assert_eq!(combo_from(&Key::Escape, 9, &m).as_deref(), Some("Escape"));
+        assert_eq!(combo_from(&Key::space, hw(65, 0x20, 0x31), &m).as_deref(), Some("Space"));
+        assert_eq!(combo_from(&Key::Escape, hw(9, 0x1B, 0x35), &m).as_deref(), Some("Escape"));
         // evdev 51 is comma, 103 is Up.
         assert_eq!(
-            combo_from(&Key::comma, 59, &ModifierType::ALT_MASK).as_deref(),
+            combo_from(&Key::comma, hw(59, 0xBC, 0x2B), &ModifierType::ALT_MASK).as_deref(),
             Some("Alt+Comma")
         );
         assert_eq!(
-            combo_from(&Key::Up, 111, &ModifierType::ALT_MASK).as_deref(),
+            combo_from(&Key::Up, hw(111, 0x26, 0x7E), &ModifierType::ALT_MASK).as_deref(),
             Some("Alt+Up")
         );
     }
