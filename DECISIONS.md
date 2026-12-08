@@ -6,7 +6,12 @@ rather than by drift.
 
 Line numbers and file names refer to the tree at `aafa1a0`.
 
-Status: **ruled**. Nothing here is built yet except D19 (the UI rewrite, merged).
+Status: **ruled and built**. Phases 1–4 of the build order are implemented; the
+verification items that need a desktop this machine does not have (D13, D14,
+D16, D18-in-menus) are marked where they stand. D22's audit is recorded below
+its own heading. Deviations found while building are recorded in
+§"Implemented" at the end rather than by editing the rulings.
+
 Each heading carries what it changes, so implementation can be read off the list.
 
 ---
@@ -103,6 +108,45 @@ The audit, to be done as part of Phase 1 rather than guessed at now:
 - Nothing gets bound to a bare letter where a text field could be focused.
 
 Verdict to be recorded by amending this file, not by silently changing defaults.
+
+**Verdict (recorded 2026-12-08, implemented).**
+
+- **Collapsed three commands into one.** `OpenLibrary` and `ShowLibrary`
+  differed only in the view you were standing in; both are now `OpenLibrary`,
+  bound to `Alt+B` and meaningful in the chooser and the editor. `ToggleOverlay`
+  — a second name for `Invoke` — is gone, so the global key is one command.
+- **`Rename` added** (`Ctrl+R`), because D12 needs a key for the name field.
+- **No bare letters.** The last two (`A`, `B`) became `Alt+A`/`Alt+B`. The one
+  bare key left is `/` for search: it is not a letter, it cannot fire while a
+  text field has focus, and it is the conventional key for the job.
+- **Every command fires only where its action means something.** `Ctrl+S` in
+  the list, `Ctrl+R` in the list, `Alt+↑` outside the list: all of these used to
+  reach an action that did nothing visible. `action_for` now checks the view.
+- **`New note` saves the draft it replaces.** With one key reachable from the
+  editor, opening a new draft used to discard the text in front of you.
+
+The set, after the sweep:
+
+| Command | Key | Fires in |
+|---|---|---|
+| Show / hide the overlay | `Meta+Shift+Space` | global |
+| New note | `Alt+A` | chooser, library, editor |
+| My notes | `Alt+B` | chooser, editor, library |
+| Focus library search | `/` | library |
+| Rename the note | `Ctrl+R` | editor |
+| Save note (stay open) | `Ctrl+S` | editor |
+| Save note and close | `Ctrl+Enter` | editor |
+| Back / close | `Esc` | every view |
+| Open settings | `Ctrl+,` | every view |
+| Delete selected note | `Delete` | library |
+| Move note up / down | `Alt+↑` / `Alt+↓` | library |
+| Toggle RTL / LTR | `Ctrl+Shift+D` | editor |
+| More / fewer preview lines | `Alt+]` | library |
+
+Migration: a config that still holds the old defaults `A`/`B` is moved to
+`Alt+A`/`Alt+B` once; a config holding bindings for commands that no longer
+exist keeps every other binding, because the bindings table is read key by key
+instead of failing the whole file on one unknown name.
 
 ### D23 — Keyboard-first is a standing rule
 Not a feature, a gate: **a feature without a key binding is not finished.**
@@ -232,3 +276,55 @@ Amended when the code lands: **F4** (Alt-A/Alt-B), **F13** (name + title +
 contents), **F15** (dropped — keyboard only), **F19** (add/remove folders, not
 change one), **5.1** (numbers replace by measurement), **4.2 F1** stays (chooser
 kept). Everything else in the SRS stands.
+
+---
+
+## Implemented — where the code went, and what changed on the way
+
+Written down because these are the places where the ruling and the code
+disagreed, and the next session should not have to rediscover why.
+
+- **D2, existing notes.** The name follows the title only for a note that has
+  no name yet. A note that already exists keeps its file name when its first
+  line is edited; otherwise every edit to the opening line would rename the
+  user's file behind their back. The name field is the way to rename it, and
+  the field previews the slug while it is still attached to the title.
+- **D2, autosave.** A new note is written under the name its title currently
+  gives, and renamed as the title grows. That is one file being renamed, not a
+  trail of junk files: the old code's worry was about creating files, and a
+  rename does not.
+- **D6, config shape.** `roots` is a list of `{ path, shown }` rather than a
+  list of paths, because the per-folder "shown" toggle has to survive a restart
+  and there is no honest place to keep it other than the settings. A bare
+  string is still accepted when reading (`roots = ["/notes/a"]`), and the old
+  `notes_dir` becomes the first root.
+- **D6, ids.** A note's id is its absolute path. The order manifest stores file
+  *names*, so a folder can be moved or synced and keep its order.
+- **D6, order.** The merged list is folders in the order they are configured,
+  and inside a folder its own manifest. `Alt+↑/↓` therefore stops at the
+  folder's edge, which is what that key can mean when order is per folder.
+- **D7, ranking.** Name → title → body. The unused `Hit` enum is now what the
+  search returns.
+- **D8.** Measured on this machine and written into `docs/PERFORMANCE.md`; the
+  SRS was amended to point at the numbers rather than repeat a guess.
+- **D9.** `notes_hotkey` is gone from the config, the Keys tab and the
+  registration. `batnotes --show-notes` still works as a CLI entry point and
+  still has a socket request of its own.
+- **D14.** `Apply desktop shortcut` is only offered when
+  `XDG_CURRENT_DESKTOP` says KDE/Plasma; elsewhere the Keys tab says to bind
+  `batnotes --show` yourself. The button no longer writes an autostart entry
+  (that is D17) and no longer writes a second shortcut (that is D9).
+- **D17.** "Start at login" is its own switch in Settings → General, and its
+  state is read from the login file rather than remembered, so it cannot
+  disagree with the desktop. Linux only; the switch is not offered where it is
+  not implemented.
+- **D18.** `assets/batnotes.svg` and `assets/batnotes.desktop` ship in the repo
+  and `flake.nix` installs both; the runtime `.desktop` entry is now visible in
+  menus (`NoDisplay=false`) and carries `Icon=batnotes`.
+- **D20.** `src/ui/gtk.rs::window_tests` builds the window, ticks, types into
+  the real `TextView`, saves, and dispatches every widget-bearing action. CI
+  runs the suite under `xvfb-run --auto-servernum ... --test-threads=1`.
+  It skips (rather than fails) when there is no display.
+- **D13 and D14's VM checks, D16, D18-in-a-menu.** Still not verified: they
+  need a Wayland VM and a macOS/Windows machine. The code says "unverified"
+  where that is the truth, which was the point of D16.

@@ -84,7 +84,9 @@ Layout:
 
 ### 5.2 Editor
 Layout:
-- Direction selector at top (RTL/LTR).
+- Name field at top: the file the note is saved as. It previews the slug of
+  the first line until it is edited by hand, and `Ctrl+R` puts the caret in it.
+- Direction selector.
 - Large text area.
 - Status line: filename, character count, save state.
 - Buttons: Save, Cancel, Delete (existing only).
@@ -93,8 +95,9 @@ Layout:
 ### 5.3 Library
 Layout:
 - Search box at top.
-- Scrollable note cards.
-- Each card shows title and at most N configured preview lines.
+- Scrollable note cards, merged from every shown folder.
+- Each card shows the name, then the title, then at most N configured preview
+  lines, then the folder it came from and its age.
 - Right-side or inline actions: open, move up/down, delete.
 
 ### 5.4 Settings
@@ -102,34 +105,41 @@ Layout:
 - Tabs: General, Keys, Storage.
 - General: preview lines, default direction, focus-loss behavior.
 - Keys: command list with editable bindings and conflict warnings.
-- Storage: notes directory, rebuild index button.
+- Storage: the list of notes folders (add, remove, show/hide), rebuild index.
 
 ## 6. Data Model
 
 ### 6.1 Note
 ```rust
 struct Note {
-    id: NoteId,
+    /// The absolute path is the identity: unique across folders.
     path: PathBuf,
-    title: String,
     direction: Direction,
     modified_at: DateTime<Utc>,
+    size: u64,
 }
 ```
+
+Name, title and contents are three different things: the name is the file
+stem (readable, chosen), the title is the first non-blank line, and the
+contents are the body.
 
 ### 6.2 Order Manifest
 ```toml
 version = 1
-order = ["id1", "id2", "id3"]
+order = ["grocery-list", "shabbat-times"]
 ```
 
-- Order manifest maps logical IDs to file names.
-- Missing IDs are appended in filesystem order.
-- Unknown IDs are ignored during load and removed on save.
+- One manifest per folder, inside that folder (`.order.toml`), so it travels
+  with the notes it orders.
+- Entries are file names without `.txt`; older manifests stored hex ids and
+  are still read.
+- Missing names are appended in filesystem order.
+- Unknown names are ignored during load and dropped on save.
 
 ### 6.3 Configuration
 ```toml
-notes_dir = "~/.batnotes/notes"
+roots = [{ path = "~/.batnotes/notes", shown = true }]
 preview_lines = 3
 default_direction = "rtl"
 focus_loss = "auto-hide" # or "prompt"
@@ -160,9 +170,9 @@ hotkeys = { invoke = "Alt", choose_a = "Alt-A", choose_b = "Alt-B", save = "Ctrl
 - Rebuild command rescans all note files.
 
 ### 8.3 Reordering
-- Primary mechanism: drag card in library.
-- Keyboard alternatives: move selected note up/down.
-- Updates persisted manifest immediately.
+- Keyboard only: the selected note moves within its own folder and stops at
+  the folder's edge, which is what "order" means in a merged list.
+- The affected folder's manifest is written immediately.
 
 ## 9. Key Binding System
 - Bindings stored as strings.
@@ -191,10 +201,12 @@ hotkeys = { invoke = "Alt", choose_a = "Alt-A", choose_b = "Alt-B", save = "Ctrl
 
 ### 11.2 Integration Tests
 - Create, edit, save, reopen, delete.
-- Reorder persistence.
-- Search across content and names.
+- Name from the title, collision suffixes, rename on disk.
+- Order persistence per folder, and across folders.
+- Search across names, titles and content.
 - RTL/LTR handling.
 - Index rebuild from files.
+- The window itself, built and driven headlessly under `xvfb-run`.
 
 ### 11.3 Manual Tests
 - Invocation speed.

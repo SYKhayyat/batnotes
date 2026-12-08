@@ -325,13 +325,53 @@ session, because it is one long-lived window that is only hidden and shown; a
 restart puts it back wherever the compositor chooses. `export_note` now has a
 button, which was the last action in the enum with no way to reach it.
 
+## 7.8 A note has an identity, a name and a title, and they are not the same thing
+
+The `DECISIONS.md` register settled this; the code follows it.
+
+- **Identity is the absolute path.** Notes used to be identified by an opaque
+  hex stem, which could not be searched, could not be displayed and could not
+  be renamed without every structure above it being told. A path is unique
+  across every folder, so `fs::rename` is the whole of a rename, and two notes
+  in two folders can share a name.
+- **The name is the file stem**, slugged from the title until the user types a
+  name of their own in the editor's name field. From that point the file keeps
+  the name it was given, because a note whose file is renamed every time its
+  first line is edited is a file that moves under the user.
+- **The title is the first non-blank line**, and it is what the list shows under
+  the name. Search looks at all three, in that order.
+
+`Storage` therefore grew `create` (name from the body, `-2`/`-3` on collision)
+and `rename` (file plus sidecar), and lost the id-shaped `save(id, …)`.
+
+## 7.9 Several folders, one list
+
+`config.roots` is a list of folders with a per-folder `shown` flag. The library
+merges the shown ones, in the order they are configured; inside a folder the
+order is that folder's own `.order.toml`. Reordering therefore moves a note
+within its folder and stops at the edge, which is the only meaning "up" can
+have in a merged list. Removing a folder forgets it and never deletes a file.
+
+The manifest stores file *names*, not paths, so a folder can be moved, synced
+or restored somewhere else and keep its order.
+
 ## 8. Tests
 
-`cargo test` — 70 unit tests covering storage atomicity and sidecars, manifest
-reconciliation, search ranking and the 10k budget, binding parsing and
-conflict detection, corrupt-config backup, id uniqueness, direction inference,
-reorder persistence, a filtered list surviving a save, global-key rebinding and
-every shipped binding's survival of the hardware-keycode path.
+`cargo test` — unit tests covering storage atomicity and sidecars, slugging and
+collision suffixes, rename with its sidecar, per-folder manifests, search
+ranking over name/title/body and the 10k budget, binding parsing and conflict
+detection, tolerant reading of a bindings table that names a command this build
+no longer has, the one-time `A`/`B` migration, corrupt-config backup, direction
+inference, reorder persistence and its folder edge, a filtered list surviving a
+save, and every shipped binding's survival of the hardware-keycode path.
+
+`src/ui/gtk.rs::window_tests` builds the real window, types into the real
+`TextView`, and dispatches every action a widget can raise (D20). CI runs it
+under `xvfb-run`. It skips when there is no display.
+
+`tests/perf.rs` is the measurement, not a threshold: `cargo test --release
+--test perf -- --ignored --nocapture`. Its numbers live in
+`docs/PERFORMANCE.md`.
 
 ## 9. Portability
 
