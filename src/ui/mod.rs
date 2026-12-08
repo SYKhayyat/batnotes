@@ -136,13 +136,71 @@ pub fn pretty_key(k: &str) -> String {
 /// under a Hebrew layout arrives as `hebrew_dalet`). Only Linux reports X11
 /// keycodes; macOS and Windows hardware codes are a different numbering
 /// entirely, so there the keysym is the only honest source.
+///
+/// GDK's hardware keycode means something different on each backend: an X11
+/// keycode on Linux, a Win32 virtual-key code on Windows, a `kVK_*` code on
+/// macOS. All three name the physical key, which is what keeps Ctrl+S working
+/// under a Hebrew layout.
+#[cfg(target_os = "linux")]
 fn hardware_name(keycode: u32) -> Option<&'static str> {
-    if cfg!(target_os = "linux") {
-        key_name_from_keycode(x11_to_evdev(keycode))
-    } else {
-        None
-    }
+    key_name_from_keycode(x11_to_evdev(keycode))
 }
+
+#[cfg(target_os = "windows")]
+fn hardware_name(keycode: u32) -> Option<&'static str> {
+    const LETTERS: [&str; 26] = [
+        "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q",
+        "R", "S", "T", "U", "V", "W", "X", "Y", "Z",
+    ];
+    const DIGITS: [&str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
+    Some(match keycode {
+        0x41..=0x5A => LETTERS[(keycode - 0x41) as usize],
+        0x30..=0x39 => DIGITS[(keycode - 0x30) as usize],
+        0xBA => "Semicolon",
+        0xBB => "Equal",
+        0xBC => "Comma",
+        0xBD => "Minus",
+        0xBE => "Period",
+        0xBF => "Slash",
+        0xC0 => "Grave",
+        0xDB => "BracketLeft",
+        0xDC => "Backslash",
+        0xDD => "BracketRight",
+        0xDE => "Apostrophe",
+        _ => return None,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn hardware_name(keycode: u32) -> Option<&'static str> {
+    // Carbon's kVK_ANSI_* codes: positional, unrelated to the active layout.
+    Some(match keycode {
+        0x00 => "A", 0x01 => "S", 0x02 => "D", 0x03 => "F", 0x04 => "H", 0x05 => "G",
+        0x06 => "Z", 0x07 => "X", 0x08 => "C", 0x09 => "V", 0x0B => "B", 0x0C => "Q",
+        0x0D => "W", 0x0E => "E", 0x0F => "R", 0x10 => "Y", 0x11 => "T", 0x12 => "1",
+        0x13 => "2", 0x14 => "3", 0x15 => "4", 0x16 => "6", 0x17 => "5", 0x18 => "Equal",
+        0x19 => "9", 0x1A => "7", 0x1B => "Minus", 0x1C => "8", 0x1D => "0", 0x1E => "BracketRight",
+        0x1F => "O", 0x20 => "U", 0x21 => "BracketLeft", 0x22 => "I", 0x23 => "P", 0x25 => "L",
+        0x26 => "J", 0x27 => "Apostrophe", 0x28 => "K", 0x29 => "Semicolon", 0x2A => "Backslash", 0x2B => "Comma",
+        0x2C => "Slash", 0x2D => "N", 0x2E => "M", 0x2F => "Period", 0x32 => "Grave",
+        _ => return None,
+    })
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+fn hardware_name(_keycode: u32) -> Option<&'static str> {
+    None
+}
+
+/// The hardware keycode of the S key on this platform, for tests.
+#[cfg(test)]
+const S_KEYCODE: u32 = if cfg!(target_os = "windows") {
+    0x53
+} else if cfg!(target_os = "macos") {
+    0x01
+} else {
+    31 + 8
+};
 
 pub fn x11_to_evdev(code: u32) -> u32 {
     code.saturating_sub(8)
@@ -435,7 +493,7 @@ mod tests {
         // With the Hebrew layout, GTK reports the S key as hebrew_dalet. A
         // shortcut must still be Ctrl+S, because that is the physical key.
         let ctrl = ModifierType::CONTROL_MASK;
-        let combo = combo_from(&Key::hebrew_dalet, 31 + 8, &ctrl);
+        let combo = combo_from(&Key::hebrew_dalet, S_KEYCODE, &ctrl);
         assert_eq!(combo.as_deref(), Some("Ctrl+S"));
     }
 
