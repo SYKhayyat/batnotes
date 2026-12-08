@@ -247,12 +247,42 @@ also stops the overlay closing, because closing implies it was captured.
 
 * `Ui::signature` fingerprinted `rows.len()` but not the query, so searching
   for something with three hits and then something else with three hits left
-  the first results on screen. It now includes the query, the selection, the
-  settings tab, the conflict count and the second global key.
+  the first results on screen. (The signature is gone — see 7.7 — and the row
+  fingerprint now covers the query.)
 * A signal fired *during* a rebuild (the search box's own `set_text`) started a
   second rebuild inside the first, and the two fought over the same widgets —
-  GTK rejected the appends and the view came out half built. Rebuilds are now
-  non-reentrant, and the search handler ignores a value it already has.
+  GTK rejected the appends and the view came out half built.
+
+## 7.7 The tree is built once and patched, not rebuilt
+
+The first working version rebuilt the whole widget tree whenever a fingerprint
+of the state changed, keeping three widgets (the editor, its counter and the
+search entry) alive by hand so that typing survived. That held, but everything
+else was torn down on every visible change: focus fell to nothing when a button
+was clicked, a click could land on a button that had just been removed, and
+signals fired by the rebuild — `set_text`, `select_row`, `set_active` — re-entered
+it, which is why `building`, `syncing_selection` and a one-shot `refocus` flag
+existed at all.
+
+The window is now four persistent pages in a `GtkStack`, each page built once
+and updated in place by `Ui::sync`. Every write is a guarded "set only if
+different" (`set_text`, `set_visible`, `set_class`), and every signal that a
+write can emit — search text, list selection, settings switches — is ignored
+while `Ctx::quiet` is held. Consequences worth naming:
+
+* **The editor never rebuilds.** Its `GtkTextView` outlives every save, theme
+  change and view switch, so the caret and the undo history stay put.
+* **Rebuilds only happen where there is no focus to lose**: the list rows (when
+  the query, the notes or the preview depth change) and the one-line hint bar.
+* **Switching views is the only thing that resizes the window**, which keeps
+  `set_default_size` from fighting the user's own focusing.
+* Pages size themselves (`Stack::set_hhomogeneous(false)`): a homogeneous stack
+  reports the widest page as every page's width, so the 640×440 capture window
+  used to open as wide as the settings screen.
+* A `Box` centres along its cross axis only. The delete confirmation sat at the
+  top of the window under `valign` alone and needed spacers above and below it.
+* Opening the library focuses the list; without it the arrows, Enter and Delete
+  the hint bar advertises went nowhere.
 
 ## 7.6 The keys screen has to tell the truth
 

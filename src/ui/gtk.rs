@@ -1,83 +1,263 @@
 //! GTK4 front end.
 //!
-//! GTK is used specifically for its text stack. egui maps codepoints through a
-//! font's `cm��`: it does no shaping and no bidi, which renders Hebrew with
-//! isolated letterforms and puts embedded numbers in the wrong place. Pango
-//! does both correctly, so every piece of note text goes through `GtkTextView`
-//! rather than a hand-drawn label.
+//! GTK is used for its text stack. egui maps codepoints through a font's
+//! `cmap`: it does no shaping and no bidi, which renders Hebrew with isolated
+//! letterforms and puts embedded numbers in the wrong place. Pango does both
+//! correctly, so every piece of note text goes through `GtkTextView` rather
+//! than a hand-drawn label.
+//!
+//! # How widgets relate to state
+//!
+//! The tree is built once and then *patched*: [`Ui::sync`] compares each piece
+//! of state with what the widget already shows and writes only what differs.
+//! Nothing is torn down while the user is looking at it.
+//!
+//! The earlier design rebuilt the whole tree whenever a fingerprint of the
+//! state changed. That destroyed the widget the user was working in: the caret
+//! was lost on every keystroke, focus fell to nothing, a click could land on a
+//! button that had just been removed, and signal handlers fired by the rebuild
+//! re-entered it. Persistent widgets remove that whole class of bug at once.
+//!
+//! # Threading
+//!
+//! One thread. `App` sits behind a `RefCell`, and a signal handler can fire
+//! while that cell is borrowed — GTK writes widget state from inside `sync`,
+//! and writing a widget can emit a signal. Handlers therefore use
+//! `try_borrow` and drop the action rather than panic across the `extern "C"`
+//! boundary, where a panic aborts the process instead of unwinding.
 
-use std::cell::RefCell;
-use std::rc::Rc;
+use std::cell::{Cell, RefCell};
+use std::rc::{Rc, Weak};
+use std::time::Duration;
 
 use gtk4::gdk;
-use gtk4::prelude::*;
 use gtk4::glib;
+use gtk4::prelude::*;
 
 use crate::app::App;
 use crate::config::{self, Command, FocusLoss};
 use crate::hotkey::HotkeySpec;
 use crate::model::Direction;
-use crate::ui::{self, Action, Row, View};
+use crate::ui::{self, Action, View};
 
-/// Shared between the widget tree and the callbacks, which GTK invokes from
-/// arbitrary signal handlers.
-pub struct Ui {
-    pub app: Rc<RefCell<App>>,
-    window: gtk4::Window,
-    /// Rebuilt on every state change; simplest correct thing for a tree this
-    /// small, and it keeps state in one place instead of across widgets.
-    root: gtk4::Box,
-    toast: gtk4::Label,
-    last_toast: RefCell<Option<String>>,
-    /// Fingerprint of the state the current tree was built from, so the tree is
-    /// only rebuilt when something visible has changed.
-    rendered: RefCell<String>,
-    /// View the current tree was built for, so resizing happens on change.
-    current_view: RefCell<View>,
-    /// Widgets that outlive a rebuild.
+// Page names in the stack. One name per [`View`], so switching views is a
+// single call with no table to keep in step.
+const PAGE_CHOOSER: &str = "chooser";
+const PAGE_EDITOR: &str = "editor";
+const PAGE_LIBRARY: &str = "library";
+const PAGE_SETTINGS: &str = "settings";
+
+fn page_name(view: View) -> &'static str {
+    match view {
+        View::Chooser => PAGE_CHOOSER,
+        View::Editor => PAGE_EDITOR,
+        View::Library => PAGE_LIBRARY,
+        View::Settings => PAGE_SETTINGS,
+    }
+}
+
+// ---- the shared context ----------------------------------------------------
+
+/// Everything a signal handler needs, without itself being a widget.
+///
+/// Handlers hold an `Rc<Ctx>` rather than an `Rc<Ui>` so that pages can be
+/// built before the `Ui` that owns them exists; `ui` is filled in once the
+/// `Ui` is constructed.
+pub struct Ctx {
+    app: Rc<RefCell<App>>,
+    ui: RefCell<Weak<Ui>>,
+    /// True while the UI is writing state into widgets, so the signals that
+    /// write emits are not read as user input.
+    quiet: Cell<u32>,
+}
+
+/// Marks a scope as a programmatic write. Nested scopes are counted, so an
+/// inner restore cannot clear the flag while an outer one still needs it.
+struct Quiet<'a>(&'a Cell<u32>);
+
+impl Drop for Quiet<'_> {
+    fn drop(&mut self) {
+        self.0.set(self.0.get().saturating_sub(1));
+    }
+}
+
+impl Ctx {
+    fn state(&self) -> std::cell::Ref<'_, App> {
+        self.app.borrow()
+    }
+
+    fn is_quiet(&self) -> bool {
+        self.quiet.get() > 0
+    }
+
+    fn quiet(&self) -> Quiet<'_> {
+        self.quiet.set(self.quiet.get() + 1);
+        Quiet(&self.quiet)
+    }
+
+    fn ui(&self) -> Option<Rc<Ui>> {
+        self.ui.borrow().upgrade()
+    }
+
+    /// Redraw from the current state.
+    fn refresh(&self) {
+        if let Some(ui) = self.ui() {
+            ui.sync();
+        }
+    }
+
+    /// Apply a user action, then redraw.
     ///
-    /// Rebuilding the whole tree is fine for static chrome, but it destroys
-    /// whatever had keyboard focus. That is what made clicking "New note"
-    /// close the window: the button was torn out from under the caret, GTK
-    /// dropped focus, and the focus-out handler read it as "the user left".
-    /// The editor is worse — it was destroyed on every keystroke.
-    editor_view: RefCell<Option<gtk4::TextView>>,
-    editor_count: RefCell<Option<gtk4::Label>>,
-    search_entry: RefCell<Option<gtk4::SearchEntry>>,
-    /// Set while the UI is writing the selection back into the list, so the
-    /// listbox's own change signal is not read as the user picking a row.
-    syncing_selection: RefCell<bool>,
-    /// True while the widget tree is being rebuilt. A signal fired by a
-    /// rebuild (setting the search box's text, for instance) used to start a
-    /// second rebuild inside the first one, and the two then fought over the
-    /// same widgets: GTK rejected the appends and the view came out half built.
-    building: RefCell<bool>,
-    /// Set while we are deliberately taking focus, so the focus-out handler
-    /// does not mistake it for the user clicking away.
-    refocus: RefCell<bool>,
+    /// GTK calls signal handlers across an `extern "C"` boundary, where a
+    /// panic cannot unwind — it aborts the process. The guard turns a widget
+    /// bug into a log line instead of a dead daemon, and deliberately does not
+    /// touch the tree afterwards: tearing widgets down from inside a handler
+    /// re-enters GTK and can panic a second time, at which point there is no
+    /// unwinding left to do.
+    fn act(&self, a: Action) {
+        if std::env::var_os("BATNOTES_DEBUG_UI").is_some() {
+            eprintln!("batnotes: act {a:?}");
+        }
+        let focus_search = matches!(a, Action::FocusSearch);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.app.borrow_mut().dispatch(a)
+        }));
+        if let Err(payload) = outcome {
+            eprintln!("batnotes: a widget handler panicked; recovered: {}", panic_text(&payload));
+            return;
+        }
+        if let Some(ui) = self.ui() {
+            ui.sync();
+            if focus_search {
+                ui.library.focus_search();
+            }
+        }
+    }
+}
+
+// ---- the window ------------------------------------------------------------
+
+pub struct Ui {
+    ctx: Rc<Ctx>,
+    window: gtk4::Window,
+
+    /// Painted CSS, reloaded only when the palette changes.
+    style: gtk4::CssProvider,
+    painted_theme: Cell<Option<config::Theme>>,
+
+    /// `.root` is the card; the overlay holds what floats above it (the toast
+    /// and the delete confirmation).
+    overlay: gtk4::Overlay,
+    root: gtk4::Box,
+    stack: gtk4::Stack,
+    banners: Banners,
+    prompt: PromptBar,
+    hints: gtk4::Box,
+    hints_signature: RefCell<String>,
+    toast: gtk4::Label,
+    toast_shown: RefCell<Option<String>>,
+    confirm: Confirm,
+
+    chooser: ChooserPage,
+    editor: EditorPage,
+    library: LibraryPage,
+    settings: SettingsPage,
+
+    /// The view currently on screen, so a switch — not every tick — is what
+    /// resizes the window and moves the caret.
+    shown_view: Cell<Option<View>>,
+    /// Set while we are deliberately moving focus, so the focus-out handler
+    /// does not mistake our own move for the user clicking away.
+    refocus: Cell<bool>,
 }
 
 /// `window` is moved in and kept: GTK must not collect the only reference to
 /// the overlay's window while the daemon is still running.
 pub fn build(app: App, window: gtk4::Window) -> Rc<Ui> {
-    let rc = Rc::new(Ui {
+    let ctx = Rc::new(Ctx {
         app: Rc::new(RefCell::new(app)),
-        window,
-        root: gtk4::Box::new(gtk4::Orientation::Vertical, 0),
-        toast: gtk4::Label::new(None),
-        last_toast: RefCell::new(None),
-        rendered: RefCell::new(String::new()),
-        current_view: RefCell::new(View::Library),
-        editor_view: RefCell::new(None),
-        editor_count: RefCell::new(None),
-        search_entry: RefCell::new(None),
-        syncing_selection: RefCell::new(false),
-        building: RefCell::new(false),
-        refocus: RefCell::new(false),
+        ui: RefCell::new(Weak::new()),
+        quiet: Cell::new(0),
     });
-    let rc2 = rc.clone();
-    rc2.init();
-    rc
+
+    let chooser = ChooserPage::build(&ctx);
+    let editor = EditorPage::build(&ctx);
+    let library = LibraryPage::build(&ctx);
+    let settings = SettingsPage::build(&ctx);
+
+    // No transition between pages: the window is one card, and a crossfade
+    // inside it reads as a flicker rather than as motion.
+    let stack = gtk4::Stack::new();
+    stack.set_transition_type(gtk4::StackTransitionType::None);
+    // Each page sizes itself. A homogeneous stack reports the widest page as
+    // the size of every page, so the small capture window opened as wide as
+    // the settings screen.
+    stack.set_hhomogeneous(false);
+    stack.set_vhomogeneous(false);
+    stack.set_vexpand(true);
+    stack.add_named(&chooser.root, Some(PAGE_CHOOSER));
+    stack.add_named(&editor.root, Some(PAGE_EDITOR));
+    stack.add_named(&library.root, Some(PAGE_LIBRARY));
+    stack.add_named(&settings.root, Some(PAGE_SETTINGS));
+
+    let hints = gtk4::Box::new(gtk4::Orientation::Horizontal, 14);
+    hints.add_css_class("hintbar");
+
+    let banners = Banners::build(&ctx);
+    let prompt = PromptBar::build(&ctx);
+
+    let root = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    root.add_css_class("root");
+    root.append(&banners.root);
+    root.append(&stack);
+    root.append(&prompt.root);
+    root.append(&hints);
+
+    // The toast and the delete confirmation float over the card rather than
+    // taking part in its layout, so showing one does not reflow the page.
+    let toast = gtk4::Label::new(None);
+    toast.add_css_class("toast");
+    toast.set_halign(gtk4::Align::Center);
+    toast.set_valign(gtk4::Align::End);
+    toast.set_margin_bottom(18);
+    toast.set_visible(false);
+
+    let confirm = Confirm::build(&ctx);
+
+    let overlay = gtk4::Overlay::new();
+    overlay.set_child(Some(&root));
+    overlay.add_overlay(&toast);
+    overlay.set_measure_overlay(&toast, false);
+    overlay.add_overlay(&confirm.root);
+    overlay.set_measure_overlay(&confirm.root, false);
+
+    let ui = Rc::new(Ui {
+        ctx: ctx.clone(),
+        window,
+        overlay: overlay.clone(),
+        style: gtk4::CssProvider::new(),
+        painted_theme: Cell::new(None),
+        root,
+        stack,
+        banners,
+        prompt,
+        hints,
+        hints_signature: RefCell::new(String::new()),
+        toast,
+        toast_shown: RefCell::new(None),
+        confirm,
+        chooser,
+        editor,
+        library,
+        settings,
+        shown_view: Cell::new(None),
+        refocus: Cell::new(false),
+    });
+
+
+    *ctx.ui.borrow_mut() = Rc::downgrade(&ui);
+    ui.init();
+    ui
 }
 
 impl Ui {
@@ -94,34 +274,24 @@ impl Ui {
         // Keep the overlay above ordinary windows without becoming a panel
         // that steals input from whatever the user is actually doing.
         w.set_modal(false);
-        w.set_default_size(620, 470);
         w.set_resizable(true);
         w.set_visible(false);
 
-        let css = self.clone().css();
-        let provider = gtk4::CssProvider::new();
-        provider.load_from_data(&css);
         if let Some(display) = gdk::Display::default() {
             gtk4::style_context_add_provider_for_display(
                 &display,
-                &provider,
+                &self.style,
                 gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
             );
         }
+        self.paint();
 
-        self.root.add_css_class("root");
         self.root.set_spacing(0);
-        w.set_child(Some(&self.root));
-
-        self.toast.add_css_class("toast");
-        self.toast.set_visible(false);
+        w.set_child(Some(&self.overlay));
 
         self.clone().wire_keys();
         self.clone().wire_focus();
-        self.clone().render_all();
-        // current_view is seeded with Editor, so the change-gated resize in
-        // rebuild() never fires for the view we open in.
-        self.apply_size(View::Chooser);
+        self.sync();
     }
 
     // ---- window control -------------------------------------------------
@@ -149,7 +319,7 @@ impl Ui {
         // — and only *after* the surface is mapped, because the script walks
         // the list of existing windows. Once mapped, the compositor may still
         // be catching up, hence the second attempt.
-        if self.app.borrow().config.keep_above {
+        if self.ctx.state().config.keep_above {
             crate::platform::apply_keep_above("batnotes");
             glib::timeout_add_local_once(Duration::from_millis(250), || {
                 crate::platform::apply_keep_above("batnotes");
@@ -167,409 +337,206 @@ impl Ui {
 
     /// Called on a timer by the bootstrap so the daemon keeps ticking while
     /// hidden, which is what lets the hotkey show it again.
-    pub fn tick(self: &Rc<Self>) {
-        let mut app = self.app.borrow_mut();
-        app.pump();
-        let want_visible = app.visible;
-        let want_toast = app.toast.as_ref().map(|(m, _)| m.clone());
-        drop(app);
-
-        if want_visible && !self.window.is_visible() {
+    pub fn tick(&self) {
+        {
+            let mut app = self.ctx.app.borrow_mut();
+            app.pump();
+        }
+        let visible = self.ctx.state().visible;
+        if visible && !self.window.is_visible() {
             self.show();
-        } else if !want_visible && self.window.is_visible() {
+        } else if !visible && self.window.is_visible() {
             self.hide();
         }
-
-        if want_toast != *self.last_toast.borrow() {
-            *self.last_toast.borrow_mut() = want_toast.clone();
-            if let Some(m) = want_toast {
-                self.toast.set_text(&m);
-                self.toast.set_visible(true);
-            } else {
-                self.toast.set_visible(false);
-            }
-        }
-
-        // Only rebuild when something the UI shows actually changed.
-        if self.signature() != *self.rendered.borrow() {
-            self.clone().render_all();
-        }
+        self.sync();
     }
 
-    /// Cheap fingerprint of everything the tree depends on.
+    // ---- state → widgets -------------------------------------------------
+
+    /// Bring every widget in the window up to date with the application state.
     ///
-    /// Deliberately excludes the note text. The editor is a live widget now,
-    /// so a keystroke changes nothing structural — but counting characters
-    /// here meant every single keystroke rebuilt the entire tree, which is
-    /// exactly what made the window blink while typing.
-    ///
-    /// The query has to be in here. Folding the list down to `rows.len()`
-    /// meant that searching for something with three hits and then something
-    /// else with three hits left the first result set on screen for ever.
-    fn signature(&self) -> String {
-        let a = self.app.borrow();
-        format!(
-            "{:?}|{:?}|{:?}|{}|{:?}|{:?}|{:?}|{}|{:?}|{:?}|{:?}|{}|{:?}|{}|{}|{:?}|{:?}|{}",
-            a.view,
-            a.ed_id,
-            a.ed_dir == Direction::Rtl,
-            a.rows.len(),
-            a.prompt,
-            a.confirm_delete,
-            a.recording,
-            a.query,
-            a.selected,
-            a.settings_tab,
-            a.config_warning,
-            a.config.theme == config::Theme::Dark,
-            a.storage_error.is_some(),
-            a.ed_id.is_none(),
-            a.conflicts.len(),
-            a.trigger_restart_pending,
-            a.recording_global,
-            a.config.notes_hotkey,
-        )
-    }
-
-    fn rebuild(self: &Rc<Self>) {
-        if *self.building.borrow() {
-            return;
-        }
-        *self.building.borrow_mut() = true;
-        self.rebuild_inner();
-        *self.building.borrow_mut() = false;
-    }
-
-    fn rebuild_inner(self: &Rc<Self>) {
-        while let Some(c) = self.root.first_child() {
-            self.root.remove(&c);
-        }
-        let app = self.app.borrow();
-        let app_view = app.view;
-        let confirm_id = app.confirm_delete.clone();
-        let warning = app.config_warning.clone();
-        let error = app.storage_error.clone();
-        if *self.current_view.borrow() != app.view {
-            *self.current_view.borrow_mut() = app.view;
-            self.apply_size(app.view);
-        }
-        // Something went wrong and the user has to be told before anything
-        // else. Both of these were written by the app and read by nothing.
-        if let Some(e) = &error {
-            let ui = self.clone();
-            self.root.append(&ui.notice(e, "banner-danger", Action::DismissError));
-        }
-        if let Some(w) = &warning {
-            let ui = self.clone();
-            self.root.append(&ui.notice(w, "banner-warn", Action::DismissWarning));
-        }
-        match app.view {
-            View::Chooser => self.build_chooser(&app),
-            View::Editor => self.build_editor(&app),
-            View::Library => self.build_library(&app),
-            View::Settings => self.build_settings(&app),
-        }
-        if let Some(p) = app.prompt.clone() {
-            let ui = self.clone();
-            self.root.append(&ui.prompt_bar(p));
-        }
-        drop(app);
-
-        self.root.append(&self.clone().hints_bar());
-        if self.last_toast.borrow().is_some() {
-            self.root.append(&self.toast.clone());
-        }
-        // Delete is irreversible, so it is confirmed. Drawn inside this window:
-        // a separate window can land behind the overlay and, with no
-        // always-on-top, the user would never see it.
-        if let Some(id) = confirm_id {
-            let ui = self.clone();
-            self.root.append(&ui.delete_overlay(id));
-        }
-
-        // Put the caret back where the user expects it. Without this the
-        // window opens focused on nothing and typing goes nowhere.
-        let want = match app_view {
-            View::Editor => self.editor_view.borrow().is_some(),
-            View::Library | View::Settings | View::Chooser => false,
-        };
-        if want {
-            *self.refocus.borrow_mut() = true;
-            if let Some(v) = self.editor_view.borrow().as_ref() {
-                v.grab_focus();
-            }
-        }
-    }
-
-    /// Rebuild only when something visible changed.
-    fn render_all(self: Rc<Self>) {
-        let sig = self.signature();
-        if *self.rendered.borrow() == sig {
-            return;
-        }
-        self.clone().rebuild();
-        *self.rendered.borrow_mut() = sig;
-    }
-
-    // ---- actions ---------------------------------------------------------
-
-    /// Apply an action and redraw.
-    ///
-    /// GTK calls signal handlers across an `extern "C"` boundary, so a panic
-    /// here cannot unwind — it aborts the process. This guard turns a widget bug
-    /// into a message instead of a dead daemon.
-    fn dispatch(self: Rc<Self>, a: Action) {
-        let this = self.clone();
-        // Some actions are about focus, not state, and have to run after the
-        // tree that holds the widget has been built.
-        let wants_focus = matches!(a, Action::FocusSearch);
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            // A signal can fire this while a borrow is already held; the
-            // action is simply dropped rather than aborting the daemon.
-            if this.app.try_borrow_mut().is_err() {
-                return;
-            }
-            this.app.borrow_mut().dispatch(a);
-            this.clone().render_all();
-        }));
-        if outcome.is_err() {
-            // Do not touch the widget tree here. Disposing it re-enters GTK
-            // signal handlers, and a second panic across the extern "C"
-            // boundary aborts the process rather than unwinding — which turns
-            // a cosmetic fault into a dead daemon.
-            eprintln!("batnotes: a widget handler panicked; recovered");
-            return;
-        }
-        if wants_focus {
-            if let Some(e) = self.search_entry.borrow().as_ref() {
-                *self.refocus.borrow_mut() = true;
-                e.grab_focus();
-            }
-        }
-    }
-
-    // ---- chrome ----------------------------------------------------------
-
-    /// A dismissible message. Errors and warnings used to be recorded in the
-    /// app state and then never drawn, which made a failed save look exactly
-    /// like a successful one.
-    fn notice(self: Rc<Self>, text: &str, style: &str, dismiss: Action) -> gtk4::Box {
-        let bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-        bar.add_css_class("notice");
-        bar.add_css_class(style);
-        let l = gtk4::Label::new(Some(text));
-        l.add_css_class("notice-text");
-        l.set_wrap(true);
-        l.set_xalign(0.0);
-        l.set_hexpand(true);
-        bar.append(&l);
-        let x = gtk4::Button::with_label("\u{2715}");
-        x.add_css_class("flat");
-        x.set_valign(gtk4::Align::Start);
-        x.set_tooltip_text(Some("Dismiss"));
-        x.connect_clicked({
-            let ui = self.clone();
-            move |_| ui.clone().dispatch(dismiss.clone())
-        });
-        bar.append(&x);
-        bar
-    }
-
-    /// A button whose label carries its own key binding as a separate chip.
-    ///
-    /// Pasting the key into the label text produced things like "Delete Del"
-    /// and "⚙ Ctrl ," — the reader cannot tell the action from its shortcut.
-    fn key_button(self: &Rc<Self>, text: &str, cmd: Command, style: &str) -> gtk4::Button {
-        let app = self.app.borrow();
-        let key = ui::pretty_key(&app.config.binding(cmd));
-        drop(app);
-        let b = gtk4::Button::new();
-        b.add_css_class(style);
-        let inner = gtk4::Box::new(gtk4::Orientation::Horizontal, 7);
-        let l = gtk4::Label::new(Some(text));
-        l.add_css_class("btn-text");
-        inner.append(&l);
-        inner.append(&keycap(&key));
-        b.set_child(Some(&inner));
-        b
-    }
-
-    fn hints_bar(self: Rc<Self>) -> gtk4::Box {
-        let bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 14);
-        bar.add_css_class("hintbar");
-        let app = self.app.borrow();
-        let hints = app.hints();
-        if hints.is_empty() {
-            // Nothing worth saying: an empty bordered strip at the bottom of
-            // the window is worse than no strip at all.
-            bar.add_css_class("hintbar-empty");
-        }
-        for hint in hints {
-            let key = match (hint.cmd, hint.literal) {
-                (Some(cmd), _) => app.config.binding(cmd),
-                (None, Some(k)) => k.to_string(),
-                _ => continue,
-            };
-            let b = keycap(&key);
-            bar.append(&b);
-            let l = gtk4::Label::new(Some(hint.label));
-            l.add_css_class("hintlabel");
-            l.set_valign(gtk4::Align::Center);
-            bar.append(&l);
-        }
-        bar
-    }
-
-    // ---- chooser ---------------------------------------------------------
-
-
-
-
-
-    // ---- editor ------------------------------------------------------------
-
-    /// Unsaved-changes guard. Non-modal by design: it must not read as an
-    /// error, because the user is mid-thought.
-    fn prompt_bar(self: Rc<Self>, which: String) -> gtk4::Box {
-        let (text, save_label) = match which.as_str() {
-            ui::PROMPT_FOCUS => (
-                "Unsaved changes — the overlay stays open so you don't lose capture.",
-                "Save & close",
-            ),
-            _ => ("Discard these changes?", "Save instead"),
-        };
-        let bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-        bar.add_css_class("banner-warn");
-
-        let l = gtk4::Label::new(Some(text));
-        l.set_wrap(true);
-        l.set_xalign(0.0);
-        l.set_hexpand(true);
-        bar.append(&l);
-
-        let save = gtk4::Button::with_label(save_label);
-        save.add_css_class("primary");
-        save.connect_clicked({
-            let ui = self.clone();
-            move |_| ui.clone().dispatch(Action::PromptAction(ui::PROMPT_SAVE_CLOSE.into()))
-        });
-        bar.append(&save);
-
-        let discard = gtk4::Button::with_label("Discard");
-        discard.add_css_class("ghost");
-        discard.connect_clicked({
-            let ui = self.clone();
-            move |_| ui.clone().dispatch(Action::PromptAction(ui::PROMPT_DISCARD.into()))
-        });
-        bar.append(&discard);
-
-        let stay = gtk4::Button::with_label("Keep writing");
-        stay.add_css_class("ghost");
-        stay.connect_clicked({
-            let ui = self.clone();
-            move |_| ui.clone().dispatch(Action::PromptAction(ui::PROMPT_STAY.into()))
-        });
-        bar.append(&stay);
-        bar
-    }
-
-    /// Delete confirmation, drawn over the current view inside the overlay.
-    /// A separate window can land behind the overlay and, with no
-    /// always-on-top, would never be seen.
-    fn delete_overlay(self: Rc<Self>, id: String) -> gtk4::Box {
-        let title = self
-            .app
-            .borrow()
-            .index
-            .get(&id)
-            .map(|d| d.title.as_str())
-            .unwrap_or("this note")
-            .to_string();
-
-        let layer = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-        layer.set_vexpand(true);
-        layer.add_css_class("scrim");
-
-        let panel = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
-        panel.add_css_class("confirm-panel");
-        panel.set_halign(gtk4::Align::Center);
-        panel.set_valign(gtk4::Align::Center);
-
-        let heading = gtk4::Label::new(Some("Delete this note?"));
-        heading.add_css_class("dialog-title");
-        heading.set_xalign(0.0);
-        panel.append(&heading);
-
-        let body = gtk4::Label::new(Some(&format!(
-            "\u{201c}{title}\u{201d} will be removed from disk. This cannot be undone."
-        )));
-        body.add_css_class("subtitle");
-        body.set_wrap(true);
-        body.set_xalign(0.0);
-        panel.append(&body);
-
-        let buttons = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-        buttons.set_halign(gtk4::Align::End);
-
-        let keep = gtk4::Button::with_label("Keep it");
-        keep.add_css_class("ghost");
-        keep.connect_clicked({
-            let ui = self.clone();
-            move |_| ui.clone().dispatch(Action::DismissConfirm)
-        });
-        buttons.append(&keep);
-
-        let del = gtk4::Button::with_label("Delete file");
-        del.add_css_class("danger");
-        del.connect_clicked({
-            let ui = self.clone();
-            let target = id.clone();
-            move |_| ui.clone().dispatch(Action::ConfirmDeleteAccepted(target.clone()))
-        });
-        buttons.append(&del);
-
-        panel.append(&buttons);
-        layer.append(&panel);
-        layer
-    }
-
-    /// Capture. The default surface and deliberately almost empty: the text,
-    /// one quiet line of status, and nothing that asks for a decision. Every
-    /// control here is something the user has to *not* think about while
-    /// trying to hold onto a thought.
-    /// Update the editor's status line and counters without touching the tree.
-    fn refresh_editor_chrome(self: &Rc<Self>) {
-        let (text, words, lines) = {
-            let a = self.app.borrow();
+    /// Runs on the tick as well as after every action, so it is written to be
+    /// cheap when nothing changed: each page compares against what it last
+    /// applied and returns early.
+    fn sync(&self) {
+        let (view, toast, warning, error, prompt, confirm) = {
+            let a = self.ctx.state();
             (
-                a.ed_text.len(),
-                a.ed_text.split_whitespace().count(),
-                a.ed_text.lines().count(),
+                a.view,
+                a.toast.as_ref().map(|(m, _)| m.clone()),
+                a.config_warning.clone(),
+                a.storage_error.clone(),
+                a.prompt.clone(),
+                a.confirm_delete.clone(),
             )
         };
-        if let Some(l) = self.editor_count.borrow().as_ref() {
-            l.set_text(&format!("{text} chars \u{00b7} {words} words \u{00b7} {lines} lines"));
+
+        self.paint();
+        self.banners.sync(&self.ctx, error.as_deref(), warning.as_deref());
+        self.prompt.sync(&self.ctx, prompt.as_deref());
+        self.confirm.sync(&self.ctx, confirm.as_deref());
+        self.sync_toast(toast.as_deref());
+
+        self.chooser.sync(&self.ctx);
+        self.editor.sync(&self.ctx);
+        self.library.sync(&self.ctx);
+        self.settings.sync(&self.ctx);
+
+        self.sync_view(view);
+        self.sync_hints();
+    }
+
+    fn sync_toast(&self, message: Option<&str>) {
+        let want = message.map(|m| m.to_string());
+        if *self.toast_shown.borrow() == want {
+            return;
+        }
+        set_text(&self.toast, message.unwrap_or(""));
+        set_visible(&self.toast, message.is_some());
+        *self.toast_shown.borrow_mut() = want;
+    }
+
+    /// Switching views is the only thing that resizes the window or moves the
+    /// caret — doing it from the tick would fight the user's own focus.
+    fn sync_view(&self, view: View) {
+        if self.shown_view.get() == Some(view) {
+            return;
+        }
+        self.shown_view.set(Some(view));
+        self.stack.set_visible_child_name(page_name(view));
+        self.apply_size(view);
+        if std::env::var_os("BATNOTES_DEBUG_UI").is_some() {
+            eprintln!("batnotes: view={view:?} stack={:?}", self.stack.visible_child_name());
+        }
+        if view == View::Editor {
+            self.refocus.set(true);
+            self.editor.focus();
+        } else if view == View::Library {
+            self.library.focus_list();
         }
     }
 
-    /// The chrome every view shares: where you are, how to get back, how to
-    /// leave, and the key for each.
-    ///
-    /// One shape for all of them. A control that appears in one view and not
-    /// another is a control you have to go looking for.
-    fn chrome(self: &Rc<Self>, app: &App, title: &str, show_back: bool) -> gtk4::Box {
-        let bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-        let key = |c: Command| ui::pretty_key(&app.config.binding(c));
-
-        if show_back {
-            let back = self.key_button("\u{2190}  Back", Command::Back, "ghost");
-            back.set_tooltip_text(Some("Return to the previous view"));
-            back.connect_clicked({
-                let ui = self.clone();
-                move |_| ui.clone().dispatch(Action::Back)
-            });
-            bar.append(&back);
+    /// The legend along the bottom. Rebuilt only when its contents change,
+    /// which is never while typing.
+    fn sync_hints(&self) {
+        let (signature, rows) = {
+            let a = self.ctx.state();
+            let mut rows: Vec<(String, String)> = Vec::new();
+            for h in a.hints() {
+                match (h.cmd, h.literal) {
+                    (Some(cmd), _) => rows.push((a.config.binding(cmd), h.label.to_string())),
+                    (None, Some(k)) => rows.push((k.to_string(), h.label.to_string())),
+                    _ => {}
+                }
+            }
+            let signature = format!("{view:?}|{rows:?}", view = a.view);
+            (signature, rows)
+        };
+        if *self.hints_signature.borrow() == signature {
+            return;
         }
+        *self.hints_signature.borrow_mut() = signature;
+
+        while let Some(c) = self.hints.first_child() {
+            self.hints.remove(&c);
+        }
+        // Nothing worth saying: an empty bordered strip at the bottom of the
+        // window is worse than no strip at all.
+        set_class(&self.hints, "hintbar-empty", rows.is_empty());
+        for (key, label) in rows {
+            self.hints.append(&keycap(&key));
+            let l = gtk4::Label::new(Some(&label));
+            l.add_css_class("hintlabel");
+            l.set_valign(gtk4::Align::Center);
+            self.hints.append(&l);
+        }
+    }
+
+    /// Reload the stylesheet when the theme changes. Everything else the
+    /// sheet draws comes from the palette in the config, which only the theme
+    /// can change at runtime.
+    fn paint(&self) {
+        let theme = self.ctx.state().config.theme;
+        if self.painted_theme.get() == Some(theme) {
+            return;
+        }
+        self.painted_theme.set(Some(theme));
+        self.style.load_from_data(&self.css());
+    }
+}
+
+// ---- shared furniture ------------------------------------------------------
+
+/// A button whose label carries the key that also triggers it.
+///
+/// Pasting the key into the label text produced things like "Delete Del" and
+/// "⚙ Ctrl ," — the reader cannot tell the action from its shortcut. The key
+/// is a separate chip, and it is refreshed when a binding changes.
+struct KeyButton {
+    button: gtk4::Button,
+    text: gtk4::Label,
+    key: gtk4::Label,
+    cmd: Command,
+}
+
+impl KeyButton {
+    fn build(ctx: &Rc<Ctx>, text: &str, cmd: Command, style: &str) -> KeyButton {
+        let key = ui::pretty_key(&ctx.state().config.binding(cmd));
+        let button = gtk4::Button::new();
+        button.add_css_class(style);
+        let inner = gtk4::Box::new(gtk4::Orientation::Horizontal, 7);
+        let label = gtk4::Label::new(Some(text));
+        label.add_css_class("btn-text");
+        inner.append(&label);
+        let chip = keycap(&key);
+        inner.append(&chip);
+        button.set_child(Some(&inner));
+        KeyButton { button, text: label, key: chip, cmd }
+    }
+
+    fn on_click(&self, ctx: &Rc<Ctx>, f: impl Fn(&Ctx) + 'static) {
+        let ctx = ctx.clone();
+        self.button.connect_clicked(move |_| f(&ctx));
+    }
+
+    fn set_text(&self, s: &str) {
+        set_text(&self.text, s);
+    }
+
+    fn set_visible(&self, v: bool) {
+        set_visible(&self.button, v);
+    }
+
+    fn sync(&self, cfg: &config::Config) {
+        set_text(&self.key, &ui::pretty_key(&cfg.binding(self.cmd)));
+    }
+}
+
+/// The header every view shares: where you are, how to get back, how to
+/// leave, and the key for each.
+///
+/// One shape for all of them. A control that appears in one view and not
+/// another is a control you have to go looking for.
+struct Chrome {
+    root: gtk4::Box,
+    back: Option<KeyButton>,
+    settings: gtk4::Button,
+    close: gtk4::Button,
+}
+
+impl Chrome {
+    fn build(ctx: &Rc<Ctx>, title: &str, show_back: bool) -> Chrome {
+        let bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+
+        let back = if show_back {
+            let b = KeyButton::build(ctx, "\u{2190}  Back", Command::Back, "ghost");
+            b.button.set_tooltip_text(Some("Return to the previous view"));
+            b.on_click(ctx, |c| c.act(Action::Back));
+            bar.append(&b.button);
+            Some(b)
+        } else {
+            None
+        };
 
         let name = gtk4::Label::new(Some(title));
         name.add_css_class("brand");
@@ -578,61 +545,375 @@ impl Ui {
         name.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
         bar.append(&name);
 
-        // The gear is an icon, not a sentence. Its binding goes in the
-        // tooltip; the hint bar already spells it out along the bottom.
         let settings = gtk4::Button::with_label("\u{2699}");
         settings.add_css_class("flat");
         settings.set_valign(gtk4::Align::Center);
-        settings.set_tooltip_text(Some(&format!(
-            "Settings ({})",
-            key(Command::Settings)
-        )));
         settings.connect_clicked({
-            let ui = self.clone();
-            move |_| ui.clone().dispatch(Action::OpenSettings)
+            let ctx = ctx.clone();
+            move |_| ctx.act(Action::OpenSettings)
         });
         bar.append(&settings);
 
         let close = gtk4::Button::with_label("\u{2715}");
         close.add_css_class("flat");
         close.set_valign(gtk4::Align::Center);
-        close.set_tooltip_text(Some(&format!("Close ({})", key(Command::Invoke))));
         close.connect_clicked({
-            let ui = self.clone();
-            move |_| ui.clone().dispatch(Action::Close)
+            let ctx = ctx.clone();
+            move |_| ctx.act(Action::Close)
         });
         bar.append(&close);
 
-        bar
+        Chrome { root: bar, back, settings, close }
     }
 
-    /// A padded content column. The card keeps the rounded corners; the
-    /// content stays clear of them.
-    fn page(&self) -> gtk4::Box {
-        let b = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-        b.set_margin_top(22);
-        b.set_margin_bottom(18);
-        b.set_margin_start(28);
-        b.set_margin_end(28);
-        b
+    fn sync(&self, cfg: &config::Config) {
+        if let Some(b) = &self.back {
+            b.sync(cfg);
+        }
+        // The gear is an icon, not a sentence. Its binding lives in the
+        // tooltip; the hint bar spells out what the buttons cannot say.
+        self.settings.set_tooltip_text(Some(&format!(
+            "Settings ({})",
+            ui::pretty_key(&cfg.binding(Command::Settings))
+        )));
+        self.close.set_tooltip_text(Some(&format!(
+            "Close ({})",
+            ui::pretty_key(&cfg.binding(Command::Invoke))
+        )));
+    }
+}
+
+/// A row of options where the current one is visible alongside the others.
+///
+/// The previous control was a `Stack` holding only the selected child, so the
+/// only option on screen was the one already in effect — you could change the
+/// value but never see what the alternatives were.
+struct Segmented {
+    root: gtk4::Box,
+    buttons: Vec<gtk4::ToggleButton>,
+}
+
+impl Segmented {
+    fn build(ctx: &Rc<Ctx>, labels: &[&str], pick: impl Fn(usize) -> Action + 'static) -> Segmented {
+        let root = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+        root.add_css_class("segmented");
+        let pick = Rc::new(pick);
+        let mut buttons = Vec::new();
+        for (i, label) in labels.iter().enumerate() {
+            let b = gtk4::ToggleButton::with_label(label);
+            b.add_css_class("segment");
+            b.connect_clicked({
+                let ctx = ctx.clone();
+                let pick = pick.clone();
+                move |_| ctx.act(pick(i))
+            });
+            root.append(&b);
+            buttons.push(b);
+        }
+        Segmented { root, buttons }
     }
 
-    /// The opening screen. Two choices, no more: capture something, or go
-    /// look at what you already have. One hotkey can only mean one thing,
-    /// and the point of the overlay is to get out of the way again.
-    fn build_chooser(self: &Rc<Self>, app: &App) {
-        let col = self.page();
+    /// Mark one option as the current value. Written straight onto the class
+    /// and the toggle state, so it cannot be mistaken for a click.
+    fn set(&self, active: usize) {
+        for (i, b) in self.buttons.iter().enumerate() {
+            let on = i == active;
+            set_class(b, "on", on);
+            if b.is_active() != on {
+                b.set_active(on);
+            }
+        }
+    }
+}
+
+/// A dismissible message.
+///
+/// Errors and warnings used to be recorded in the app state and then never
+/// drawn, which made a failed save look exactly like a successful one. The bar
+/// now exists once and is shown or hidden, so the page below it does not jump
+/// when a message appears.
+struct Notice {
+    root: gtk4::Box,
+    label: gtk4::Label,
+}
+
+impl Notice {
+    fn build(ctx: &Rc<Ctx>, style: &str, dismiss: Action) -> Notice {
+        let bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        bar.add_css_class("notice");
+        bar.add_css_class(style);
+        let label = gtk4::Label::new(None);
+        label.add_css_class("notice-text");
+        label.set_wrap(true);
+        label.set_xalign(0.0);
+        label.set_hexpand(true);
+        bar.append(&label);
+
+        let x = gtk4::Button::with_label("\u{2715}");
+        x.add_css_class("flat");
+        x.set_valign(gtk4::Align::Start);
+        x.set_tooltip_text(Some("Dismiss"));
+        x.connect_clicked({
+            let ctx = ctx.clone();
+            move |_| ctx.act(dismiss.clone())
+        });
+        bar.append(&x);
+        bar.set_visible(false);
+        Notice { root: bar, label }
+    }
+
+    fn show(&self, text: Option<&str>) {
+        match text {
+            Some(t) => {
+                set_text(&self.label, t);
+                set_visible(&self.root, true);
+            }
+            None => set_visible(&self.root, false),
+        }
+    }
+}
+
+struct Banners {
+    root: gtk4::Box,
+    error: Notice,
+    warning: Notice,
+}
+
+impl Banners {
+    fn build(ctx: &Rc<Ctx>) -> Banners {
+        let root = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        let error = Notice::build(ctx, "banner-danger", Action::DismissError);
+        let warning = Notice::build(ctx, "banner-warn", Action::DismissWarning);
+        root.append(&error.root);
+        root.append(&warning.root);
+        Banners { root, error, warning }
+    }
+
+    fn sync(&self, _ctx: &Rc<Ctx>, error: Option<&str>, warning: Option<&str>) {
+        self.error.show(error);
+        self.warning.show(warning);
+    }
+}
+
+/// Unsaved-changes guard. Non-modal by design: it must not read as an error,
+/// because the user is mid-thought.
+struct PromptBar {
+    root: gtk4::Box,
+    label: gtk4::Label,
+    save: gtk4::Button,
+    shown: RefCell<Option<String>>,
+}
+
+impl PromptBar {
+    fn build(ctx: &Rc<Ctx>) -> PromptBar {
+        let bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        bar.add_css_class("banner-warn");
+
+        let label = gtk4::Label::new(None);
+        label.set_wrap(true);
+        label.set_xalign(0.0);
+        label.set_hexpand(true);
+        bar.append(&label);
+
+        let button = |text: &str, style: &str, act: Action| {
+            let b = gtk4::Button::with_label(text);
+            b.add_css_class(style);
+            b.connect_clicked({
+                let ctx = ctx.clone();
+                move |_| ctx.act(act.clone())
+            });
+            bar.append(&b);
+            b
+        };
+        let save = button("Save & close", "primary", Action::PromptAction(ui::PROMPT_SAVE_CLOSE.into()));
+        button("Discard", "ghost", Action::PromptAction(ui::PROMPT_DISCARD.into()));
+        button("Keep writing", "ghost", Action::PromptAction(ui::PROMPT_STAY.into()));
+
+        bar.set_visible(false);
+        PromptBar { root: bar, label, save, shown: RefCell::new(None) }
+    }
+
+    fn sync(&self, _ctx: &Rc<Ctx>, prompt: Option<&str>) {
+        let shown = self.shown.borrow().clone();
+        if shown.as_deref() == prompt {
+            return;
+        }
+        *self.shown.borrow_mut() = prompt.map(|p| p.to_string());
+        let Some(which) = prompt else {
+            self.root.set_visible(false);
+            return;
+        };
+        // Two prompts share the bar: leaving the overlay, and abandoning an
+        // edit. They differ in the sentence and in what the primary button
+        // promises, and in nothing else.
+        let (text, save) = if which == ui::PROMPT_FOCUS {
+            (
+                "Unsaved changes \u{2014} the overlay stays open so you don't lose capture.",
+                "Save & close",
+            )
+        } else {
+            ("Discard these changes?", "Save instead")
+        };
+        set_text(&self.label, text);
+        self.save.set_label(save);
+        self.root.set_visible(true);
+    }
+}
+
+/// Delete confirmation, drawn over the current view inside the overlay.
+///
+/// A separate window can land behind the overlay and, with no always-on-top,
+/// would never be seen.
+struct Confirm {
+    root: gtk4::Box,
+    body: gtk4::Label,
+    shown: RefCell<Option<(String, String)>>,
+}
+
+impl Confirm {
+    fn build(ctx: &Rc<Ctx>) -> Confirm {
+        let layer = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        layer.set_vexpand(true);
+        layer.set_hexpand(true);
+        layer.add_css_class("scrim");
+
+        let panel = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
+        panel.add_css_class("confirm-panel");
+        panel.set_halign(gtk4::Align::Center);
+        // A `Box` centres along its cross axis only, so vertical centring
+        // needs spacers on either side. `valign` alone left the panel pinned
+        // to the top of the window.
+        let top_gap = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        top_gap.set_vexpand(true);
+        let bottom_gap = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        bottom_gap.set_vexpand(true);
+
+        let heading = gtk4::Label::new(Some("Delete this note?"));
+        heading.add_css_class("dialog-title");
+        heading.set_xalign(0.0);
+        panel.append(&heading);
+
+        let body = gtk4::Label::new(None);
+        body.add_css_class("subtitle");
+        body.set_wrap(true);
+        body.set_xalign(0.0);
+        // Without a width limit the label reports the whole sentence as its
+        // natural width, so the panel widened the dialog instead of wrapping
+        // the text inside it.
+        body.set_max_width_chars(44);
+        panel.append(&body);
+
+        let buttons = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        buttons.set_halign(gtk4::Align::End);
+
+        let keep = gtk4::Button::with_label("Keep it");
+        keep.add_css_class("ghost");
+        keep.connect_clicked({
+            let ctx = ctx.clone();
+            move |_| ctx.act(Action::DismissConfirm)
+        });
+        buttons.append(&keep);
+
+        let del = gtk4::Button::with_label("Delete file");
+        del.add_css_class("danger");
+        del.connect_clicked({
+            let ctx = ctx.clone();
+            move |_| {
+                // Read the target at click time: the confirmation survives
+                // state changes, so an id captured at build time could be
+                // stale by the time the button is pressed.
+                let id = ctx.state().confirm_delete.clone();
+                if let Some(id) = id {
+                    ctx.act(Action::ConfirmDeleteAccepted(id));
+                }
+            }
+        });
+        buttons.append(&del);
+
+        panel.append(&buttons);
+        layer.append(&top_gap);
+        layer.append(&panel);
+        layer.append(&bottom_gap);
+        layer.set_visible(false);
+        Confirm { root: layer, body, shown: RefCell::new(None) }
+    }
+
+    fn sync(&self, ctx: &Rc<Ctx>, id: Option<&str>) {
+        let some = id.map(|i| {
+            let title = ctx
+                .state()
+                .index
+                .get(i)
+                .map(|d| d.title.as_str().to_string())
+                .unwrap_or_else(|| "this note".to_string());
+            (i.to_string(), title)
+        });
+        if *self.shown.borrow() == some {
+            return;
+        }
+        let visible = some.is_some();
+        *self.shown.borrow_mut() = some.clone();
+        if let Some((_, title)) = some {
+            set_text(
+                &self.body,
+                &format!(
+                    "\u{201c}{title}\u{201d} will be removed from disk. This cannot be undone."
+                ),
+            );
+        }
+        set_visible(&self.root, visible);
+    }
+}
+
+/// A padded content column. The card keeps the rounded corners; the content
+/// stays clear of them.
+fn page() -> gtk4::Box {
+    let b = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    b.set_margin_top(22);
+    b.set_margin_bottom(18);
+    b.set_margin_start(28);
+    b.set_margin_end(28);
+    b
+}
+
+// ---- chooser ---------------------------------------------------------------
+
+/// The opening screen. Two choices, no more: capture something, or go look at
+/// what you already have. One hotkey can only mean one thing, and the point of
+/// the overlay is to get out of the way again.
+struct ChooserPage {
+    root: gtk4::Box,
+    heading: gtk4::Label,
+    detail: gtk4::Label,
+    new_key: gtk4::Label,
+    lib_key: gtk4::Label,
+    close_key: gtk4::Label,
+    signature: RefCell<String>,
+}
+
+impl ChooserPage {
+    fn build(ctx: &Rc<Ctx>) -> ChooserPage {
+        let (dir, close_key, detail_text) = {
+            let a = ctx.state();
+            (
+                a.config.default_direction,
+                a.config.binding(Command::Invoke),
+                chooser_detail(&a),
+            )
+        };
+
+        let col = page();
 
         let over = gtk4::Label::new(Some("CAPTURE OR REVIEW"));
         over.add_css_class("overline");
         over.set_xalign(0.0);
         col.append(&over);
 
-        let h = gtk4::Label::new(Some("What do you want to do?"));
-        h.add_css_class("display");
-        h.set_xalign(0.0);
-        set_direction(&h, app.config.default_direction);
-        col.append(&h);
+        let heading = gtk4::Label::new(Some("What do you want to do?"));
+        heading.add_css_class("display");
+        heading.set_xalign(0.0);
+        set_direction(&heading, dir);
+        col.append(&heading);
 
         let sub = gtk4::Label::new(Some(
             "Notes are plain text files on disk. Nothing leaves this machine.",
@@ -646,851 +927,848 @@ impl Ui {
         gap.set_margin_top(14);
         col.append(&gap);
 
-        col.append(&self.clone().choice_row(
+        // Deliberately a list, not a grid of tiles: a list reads as a menu you
+        // can move through, which is faster than hunting for the right tile.
+        let (new_row, new_chip, _) = choice_row(
+            ctx,
             "\u{270f}",
             "New note",
             "Blank page, cursor ready. Type, save, gone.",
-            &ui::pretty_key(&app.config.binding(Command::NewNote)),
             Action::NewNote,
-        ));
-
-        let hebrew = app
-            .order
-            .iter()
-            .filter(|id| {
-                app.index
-                    .get(id)
-                    .map(|d| d.direction == Direction::Rtl)
-                    .unwrap_or(false)
-            })
-            .count();
-        let detail = if app.order.is_empty() {
-            "Nothing here yet \u{2014} start with a new note".to_string()
-        } else {
-            format!(
-                "{} note{} \u{00b7} {} Hebrew \u{00b7} search, reopen, delete",
-                app.order.len(),
-                if app.order.len() == 1 { "" } else { "s" },
-                hebrew
-            )
-        };
-        col.append(&self.clone().choice_row(
+        );
+        col.append(&new_row);
+        let (lib_row, lib_chip, detail) = choice_row(
+            ctx,
             "\u{25a6}",
             "My notes",
-            &detail,
-            &ui::pretty_key(&app.config.binding(Command::OpenLibrary)),
+            &detail_text,
             Action::ShowLibrary,
-        ));
+        );
+        col.append(&lib_row);
 
         let foot = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
-        let hint = gtk4::Label::new(Some(&format!(
-            "Press {} any time to dismiss",
-            ui::pretty_key(&app.config.binding(Command::Invoke))
-        )));
-        hint.add_css_class("chooser-foot");
-        hint.set_xalign(0.0);
+        let hint = gtk4::Label::new(Some("Press"));
+        let hint2 = gtk4::Label::new(Some("any time to dismiss"));
+        for l in [&hint, &hint2] {
+            l.add_css_class("chooser-foot");
+            l.set_xalign(0.0);
+        }
+        let close_key_label = keycap(&ui::pretty_key(&close_key));
         hint.set_hexpand(true);
         foot.append(&hint);
+        foot.append(&close_key_label);
+        foot.append(&hint2);
 
         let close = gtk4::Button::with_label("\u{2715}  Close");
         close.add_css_class("ghost");
-        close.set_tooltip_text(Some(&format!(
-            "{}",
-            ui::pretty_key(&app.config.binding(Command::Back))
-        )));
+        close.set_tooltip_text(Some("Esc"));
         close.connect_clicked({
-            let ui = self.clone();
-            move |_| ui.clone().dispatch(Action::Close)
+            let ctx = ctx.clone();
+            move |_| ctx.act(Action::Close)
         });
         foot.append(&close);
         col.append(&foot);
 
-        self.root.append(&col);
+        ChooserPage {
+            root: col,
+            heading,
+            detail,
+            new_key: new_chip,
+            lib_key: lib_chip,
+            close_key: close_key_label,
+            signature: RefCell::new(String::new()),
+        }
     }
 
-    /// One full-width destination row. Deliberately not a grid of cards: a
-    /// list reads as a menu you can move through, which is faster than
-    /// hunting for the right tile.
-    fn choice_row(
-        self: &Rc<Self>,
-        icon: &str,
-        title: &str,
-        detail: &str,
-        key: &str,
-        action: Action,
-    ) -> gtk4::Button {
-        let row = gtk4::Button::new();
-        row.add_css_class("choice-row");
+    fn sync(&self, ctx: &Rc<Ctx>) {
+        let (signature, dir, new_key, lib_key, close_key, detail) = {
+            let a = ctx.state();
+            let dir = a.config.default_direction;
+            let new_key = ui::pretty_key(&a.config.binding(Command::NewNote));
+            let lib_key = ui::pretty_key(&a.config.binding(Command::OpenLibrary));
+            let close_key = ui::pretty_key(&a.config.binding(Command::Invoke));
+            let detail = chooser_detail(&a);
+            let signature =
+                format!("{dir:?}|{new_key}|{lib_key}|{close_key}|{detail}");
+            (signature, dir, new_key, lib_key, close_key, detail)
+        };
+        if *self.signature.borrow() == signature {
+            return;
+        }
+        *self.signature.borrow_mut() = signature;
 
-        let box_ = gtk4::Box::new(gtk4::Orientation::Horizontal, 16);
-        let icon_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-        icon_box.add_css_class("choice-icon");
-        icon_box.set_valign(gtk4::Align::Center);
-        let ic = gtk4::Label::new(Some(icon));
-        ic.add_css_class("choice-glyph");
-        icon_box.append(&ic);
-        box_.append(&icon_box);
-
-        let texts = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-        let t = gtk4::Label::new(Some(title));
-        t.add_css_class("choice-title");
-        t.set_xalign(0.0);
-        texts.append(&t);
-        let d = gtk4::Label::new(Some(detail));
-        d.add_css_class("choice-count");
-        d.set_xalign(0.0);
-        d.set_wrap(true);
-        texts.append(&d);
-        box_.append(&texts);
-
-        let kbd = keycap(key);
-        kbd.set_valign(gtk4::Align::Center);
-        box_.append(&kbd);
-
-        let arrow = gtk4::Label::new(Some("\u{2192}"));
-        arrow.add_css_class("choice-arrow");
-        arrow.set_valign(gtk4::Align::Center);
-        box_.append(&arrow);
-
-        row.set_child(Some(&box_));
-        row.connect_clicked({
-            let ui = self.clone();
-            move |_| ui.clone().dispatch(action.clone())
-        });
-        row
+        set_direction(&self.heading, dir);
+        set_text(&self.new_key, &new_key);
+        set_text(&self.lib_key, &lib_key);
+        set_text(&self.close_key, &close_key);
+        set_text(&self.detail, &detail);
     }
+}
 
-    fn build_editor(self: &Rc<Self>, app: &App) {
-        let col = self.page();
+/// The one line under "My notes": what is actually in the library.
+fn chooser_detail(a: &App) -> String {
+    if a.order.is_empty() {
+        return "Nothing here yet \u{2014} start with a new note".to_string();
+    }
+    format!(
+        "{} note{} \u{00b7} {} Hebrew \u{00b7} search, reopen, delete",
+        a.order.len(),
+        if a.order.len() == 1 { "" } else { "s" },
+        a.hebrew_count()
+    )
+}
+
+/// One full-width destination row. Returns the row, the label holding its key
+/// and the label holding its detail line, which the page keeps so a rebinding
+/// or a library change updates them in place.
+fn choice_row(
+    ctx: &Rc<Ctx>,
+    icon: &str,
+    title: &str,
+    detail: &str,
+    action: Action,
+) -> (gtk4::Button, gtk4::Label, gtk4::Label) {
+    let row = gtk4::Button::new();
+    row.add_css_class("choice-row");
+
+    let outer = gtk4::Box::new(gtk4::Orientation::Horizontal, 16);
+    let icon_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    icon_box.add_css_class("choice-icon");
+    icon_box.set_valign(gtk4::Align::Center);
+    let glyph = gtk4::Label::new(Some(icon));
+    glyph.add_css_class("choice-glyph");
+    icon_box.append(&glyph);
+    outer.append(&icon_box);
+
+    let texts = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+    let t = gtk4::Label::new(Some(title));
+    t.add_css_class("choice-title");
+    t.set_xalign(0.0);
+    texts.append(&t);
+    let d = gtk4::Label::new(Some(detail));
+    d.add_css_class("choice-count");
+    d.set_xalign(0.0);
+    d.set_wrap(true);
+    texts.append(&d);
+    outer.append(&texts);
+
+    let chip = keycap("");
+    chip.set_valign(gtk4::Align::Center);
+    outer.append(&chip);
+    let detail_label = d.clone();
+
+    let arrow = gtk4::Label::new(Some("\u{2192}"));
+    arrow.add_css_class("choice-arrow");
+    arrow.set_valign(gtk4::Align::Center);
+    outer.append(&arrow);
+
+    row.set_child(Some(&outer));
+    row.connect_clicked({
+        let ctx = ctx.clone();
+        move |_| ctx.act(action.clone())
+    });
+    (row, chip, detail_label)
+}
+
+// ---- editor ----------------------------------------------------------------
+
+/// Capture. The default surface and deliberately almost empty: the text, one
+/// quiet line of status, and nothing that asks for a decision.
+struct EditorPage {
+    root: gtk4::Box,
+    chrome: Chrome,
+    title: gtk4::Label,
+    view: gtk4::TextView,
+    /// What the buffer holds, as far as the UI knows. The buffer is written
+    /// only when the app's text differs from this, so a keystroke never
+    /// round-trips through the state.
+    buffer_text: Rc<RefCell<String>>,
+    count: gtk4::Label,
+    notes: KeyButton,
+    dir: KeyButton,
+    export: gtk4::Button,
+    delete: KeyButton,
+    save: KeyButton,
+    last_title: RefCell<String>,
+    last_dir: Cell<Option<Direction>>,
+    last_has_id: Cell<Option<bool>>,
+    last_keys: RefCell<String>,
+}
+
+impl EditorPage {
+    fn build(ctx: &Rc<Ctx>) -> EditorPage {
+        let col = page();
         col.set_spacing(6);
 
-        col.append(&self.chrome(app, "batnotes", true));
+        let chrome = Chrome::build(ctx, "batnotes", true);
+        col.append(&chrome.root);
         col.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
 
         // The title, not the filename. The id is opaque and meaningless to a
         // person; in the list it read as noise.
-        let label: String = match &app.ed_id {
-            Some(id) => app
-                .index
-                .get(id)
-                .map(|d| d.title.as_str().to_string())
-                .unwrap_or_else(|| "Note".to_string()),
-            None => "New note".to_string(),
-        };
-        let name = gtk4::Label::new(Some(&label));
-        name.add_css_class("section-title");
-        name.set_xalign(0.0);
-        name.set_hexpand(true);
-        name.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
-        col.append(&name);
+        let title = gtk4::Label::new(None);
+        title.add_css_class("section-title");
+        title.set_xalign(0.0);
+        title.set_hexpand(true);
+        title.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
+        col.append(&title);
 
-        // The header used to be appended here as well, so the editor rendered
-        // two identical chrome bars with a separator between them.
+        let count = gtk4::Label::new(None);
+        count.add_css_class("subtitle");
+        count.set_xalign(0.0);
 
-        // Reuse the live TextView. A new one per keystroke destroyed the
-        // buffer the user was typing into and lost the caret every character.
-        let view = match self.editor_view.borrow_mut().take() {
-            Some(v) => v,
-            None => {
-                let v = gtk4::TextView::new();
-                v.set_wrap_mode(gtk4::WrapMode::WordChar);
-                v.set_hexpand(true);
-                v.set_vexpand(true);
-                v.add_css_class("note");
-                v.add_css_class("writing");
-                v.set_top_margin(14);
-                v.set_bottom_margin(14);
-                v.set_left_margin(16);
-                v.set_right_margin(16);
+        let view = gtk4::TextView::new();
+        view.set_wrap_mode(gtk4::WrapMode::WordChar);
+        view.set_hexpand(true);
+        view.set_vexpand(true);
+        view.add_css_class("note");
+        view.add_css_class("writing");
+        view.set_top_margin(14);
+        view.set_bottom_margin(14);
+        view.set_left_margin(16);
+        view.set_right_margin(16);
 
-                let buffer = v.buffer();
-                buffer.connect_changed({
-                    let ui = self.clone();
-                    move |b| {
-                        let text = b.text(&b.start_iter(), &b.end_iter(), false).to_string();
-                        // try_borrow, not borrow: this signal also fires from
-                        // set_text during a rebuild, which is already holding
-                        // the borrow that produced the text.
-                        let Ok(mut app) = ui.app.try_borrow_mut() else {
-                            return;
-                        };
-                        if app.ed_text == text {
-                            return;
-                        }
-                        app.ed_text = text;
-                        app.note_edited();
-                        drop(app);
-                        // Update in place. Rebuilding here would destroy the
-                        // view this very handler belongs to.
-                        ui.refresh_editor_chrome();
-                    }
-                });
-                v
+        let buffer_text = Rc::new(RefCell::new(String::new()));
+        view.buffer().connect_changed({
+            let ctx = ctx.clone();
+            let buffer_text = buffer_text.clone();
+            let count = count.clone();
+            move |b| {
+                // A signal fired by our own `set_text` is not an edit.
+                if ctx.is_quiet() {
+                    return;
+                }
+                let text = b.text(&b.start_iter(), &b.end_iter(), false).to_string();
+                *buffer_text.borrow_mut() = text.clone();
+                set_text(&count, &count_text(&text));
+                // try_borrow: the UI may be inside a read of the state when
+                // this fires, and a panic here would abort the process.
+                let Ok(mut app) = ctx.app.try_borrow_mut() else {
+                    return;
+                };
+                if app.ed_text == text {
+                    return;
+                }
+                app.ed_text = text;
+                app.note_edited();
             }
-        };
-        let buffer = view.buffer();
-        if buffer.text(&buffer.start_iter(), &buffer.end_iter(), false).to_string() != app.ed_text {
-            buffer.set_text(&app.ed_text);
-        }
-        set_direction(&view, app.ed_dir);
+        });
         col.append(&view);
 
         let foot = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-        // Take before matching: a temporary borrow in the match scrutinee is
-        // held for the whole match, so touching the cell inside an arm
-        // panics with "already borrowed".
-        let cached = self.editor_count.borrow_mut().take();
-        let count = match cached {
-            Some(l) => l,
-            None => {
-                let l = gtk4::Label::new(None);
-                l.add_css_class("subtitle");
-                l
-            }
-        };
-        count.set_xalign(0.0);
         count.set_hexpand(true);
-        *self.editor_count.borrow_mut() = Some(count.clone());
         foot.append(&count);
 
-        // Every action reachable by button as well as by key.
-        let notes = self.key_button("\u{25a6}  My notes", Command::ShowLibrary, "ghost");
-        notes.connect_clicked({
-            let ui = self.clone();
-            move |_| ui.clone().dispatch(Action::ShowLibrary)
-        });
-        foot.append(&notes);
+        // Every action is reachable by button as well as by key.
+        let notes = KeyButton::build(ctx, "\u{25a6}  My notes", Command::ShowLibrary, "ghost");
+        notes.on_click(ctx, |c| c.act(Action::ShowLibrary));
+        foot.append(&notes.button);
 
         // Direction was only ever reachable through a keyboard shortcut that
         // nothing on screen mentioned. SRS F7 asks for it to be selectable,
         // and for a Hebrew note the difference is the whole layout.
-        let dir_label = if app.ed_dir == Direction::Rtl {
-            "\u{202b} RTL"
-        } else {
-            "\u{202a} LTR"
-        };
-        let dir = self.key_button(dir_label, Command::ToggleDirection, "ghost");
-        dir.set_tooltip_text(Some("Switch the base writing direction"));
-        dir.connect_clicked({
-            let ui = self.clone();
-            move |_| {
-                let next = ui.app.borrow().ed_dir.other();
-                ui.clone().dispatch(Action::SetDirection(next));
-            }
+        let dir = KeyButton::build(ctx, "\u{202b} RTL", Command::ToggleDirection, "ghost");
+        dir.button
+            .set_tooltip_text(Some("Switch the base writing direction"));
+        dir.on_click(ctx, |c| {
+            let next = c.state().ed_dir.other();
+            c.act(Action::SetDirection(next));
         });
-        foot.append(&dir);
+        foot.append(&dir.button);
 
         // Delete is here as well as on the row, so a note can be removed from
         // where it is being read.
-        if let Some(id) = app.ed_id.clone() {
-            let exp = gtk4::Button::with_label("Export");
-            exp.add_css_class("ghost");
-            exp.set_tooltip_text(Some("Write a copy to your downloads folder"));
-            exp.connect_clicked({
-                let ui = self.clone();
-                let target = id.clone();
-                move |_| ui.clone().dispatch(Action::ExportNote(target.clone()))
-            });
-            foot.append(&exp);
-
-            let del = self.key_button("Delete", Command::DeleteNote, "ghost");
-            del.connect_clicked({
-                let ui = self.clone();
-                let target = id.clone();
-                move |_| ui.clone().dispatch(Action::ConfirmDelete(target.clone()))
-            });
-            foot.append(&del);
-        }
-
-        let save = self.key_button("Save", Command::SaveClose, "primary");
-        save.connect_clicked({
-            let ui = self.clone();
-            move |_| ui.clone().dispatch(Action::Save { close: true })
+        let export = gtk4::Button::with_label("Export");
+        export.add_css_class("ghost");
+        export.set_tooltip_text(Some("Write a copy to your downloads folder"));
+        export.connect_clicked({
+            let ctx = ctx.clone();
+            move |_| {
+                // Bind the id before acting: a `Ref` held across the `if let`
+                // body would still be borrowed when `act` asks for it mutably.
+                let id = ctx.state().ed_id.clone();
+                if let Some(id) = id {
+                    ctx.act(Action::ExportNote(id));
+                }
+            }
         });
-        foot.append(&save);
+        foot.append(&export);
+
+        let delete = KeyButton::build(ctx, "Delete", Command::DeleteNote, "ghost");
+        delete.on_click(ctx, |c| {
+            let id = c.state().ed_id.clone();
+            if let Some(id) = id {
+                c.act(Action::ConfirmDelete(id));
+            }
+        });
+        foot.append(&delete.button);
+
+        let save = KeyButton::build(ctx, "Save", Command::SaveClose, "primary");
+        save.on_click(ctx, |c| c.act(Action::Save { close: true }));
+        foot.append(&save.button);
         col.append(&foot);
 
-        self.root.append(&col);
-        // The caret must be in the note the instant the overlay appears.
-        view.grab_focus();
+        EditorPage {
+            root: col,
+            chrome,
+            title,
+            view,
+            buffer_text,
+            count,
+            notes,
+            dir,
+            export,
+            delete,
+            save,
+            last_title: RefCell::new(String::new()),
+            last_dir: Cell::new(None),
+            last_has_id: Cell::new(None),
+            last_keys: RefCell::new(String::new()),
+        }
     }
 
-    // ---- library -------------------------------------------------------------
+    /// Put the caret in the note. Called when the editor becomes the visible
+    /// view, not on every tick — that would take the caret back from the user.
+    fn focus(&self) {
+        self.view.grab_focus();
+    }
 
-    fn build_library(self: &Rc<Self>, app: &App) {
-        let col = self.page();
+    fn sync(&self, ctx: &Rc<Ctx>) {
+        let (title, dir, has_id, same_text, key_sig) = {
+            let a = ctx.state();
+            let title = match &a.ed_id {
+                Some(id) => a
+                    .index
+                    .get(id)
+                    .map(|d| d.title.as_str().to_string())
+                    .unwrap_or_else(|| "Note".to_string()),
+                None => "New note".to_string(),
+            };
+            let same = self.buffer_text.borrow().as_str() == a.ed_text.as_str();
+            // The buttons carry the key for their own action, so a rebinding
+            // has to reach them.
+            let key_sig = format!(
+                "{}|{}|{}|{}|{}|{}",
+                a.config.binding(Command::ShowLibrary),
+                a.config.binding(Command::ToggleDirection),
+                a.config.binding(Command::DeleteNote),
+                a.config.binding(Command::SaveClose),
+                a.config.binding(Command::Back),
+                a.config.binding(Command::Settings),
+            );
+            (title, a.ed_dir, a.ed_id.is_some(), same, key_sig)
+        };
+
+        if *self.last_title.borrow() != title {
+            set_text(&self.title, &title);
+            *self.last_title.borrow_mut() = title;
+        }
+
+        if self.last_dir.get() != Some(dir) {
+            self.last_dir.set(Some(dir));
+            set_direction(&self.view, dir);
+            self.dir.set_text(if dir == Direction::Rtl {
+                "\u{202b} RTL"
+            } else {
+                "\u{202a} LTR"
+            });
+        }
+
+        if self.last_has_id.get() != Some(has_id) {
+            self.last_has_id.set(Some(has_id));
+            set_visible(&self.export, has_id);
+            self.delete.set_visible(has_id);
+        }
+
+        if !self.last_keys.borrow().eq(&key_sig) {
+            *self.last_keys.borrow_mut() = key_sig;
+            let a = ctx.state();
+            self.chrome.sync(&a.config);
+            self.notes.sync(&a.config);
+            self.dir.sync(&a.config);
+            self.delete.sync(&a.config);
+            self.save.sync(&a.config);
+        }
+
+        // The app changed the text under us: a note was opened, discarded or
+        // cleared. Write it into the buffer once, and let the caret stay
+        // wherever the user last put it.
+        if !same_text {
+            let text = ctx.state().ed_text.clone();
+            *self.buffer_text.borrow_mut() = text.clone();
+            let _quiet = ctx.quiet();
+            self.view.buffer().set_text(&text);
+            set_text(&self.count, &count_text(&text));
+        }
+    }
+}
+
+/// The status line under the note: how much is there, in the units a person
+/// checks while writing.
+fn count_text(text: &str) -> String {
+    format!(
+        "{} chars \u{00b7} {} words \u{00b7} {} lines",
+        text.chars().count(),
+        text.split_whitespace().count(),
+        text.lines().count()
+    )
+}
+
+// ---- library ---------------------------------------------------------------
+
+/// One line of the list, pre-rendered from the index. Built only when the
+/// contents change, so moving the selection does not re-read every note.
+#[derive(PartialEq)]
+struct RowModel {
+    id: String,
+    title: String,
+    preview: String,
+    meta: String,
+    rtl: bool,
+}
+
+struct LibraryPage {
+    root: gtk4::Box,
+    chrome: Chrome,
+    count: gtk4::Label,
+    add: KeyButton,
+    search: gtk4::SearchEntry,
+    list: gtk4::ListBox,
+    scroller: gtk4::ScrolledWindow,
+    empty: gtk4::Box,
+    empty_title: gtk4::Label,
+    empty_detail: gtk4::Label,
+    up: KeyButton,
+    down: KeyButton,
+    delete: KeyButton,
+
+    /// Fingerprint of what the rows were built from. Reading every note's
+    /// preview on each tick would make an idle overlay cost real work.
+    rows_key: Cell<u64>,
+    last_query: RefCell<String>,
+    last_selected: Cell<usize>,
+    last_keys: RefCell<String>,
+    last_empty: Cell<Option<bool>>,
+}
+
+impl LibraryPage {
+    fn build(ctx: &Rc<Ctx>) -> LibraryPage {
+        let col = page();
         col.set_spacing(8);
-        let ch = self.chrome(app, "batnotes", true);
-        col.append(&ch);
+
+        let chrome = Chrome::build(ctx, "batnotes", true);
+        col.append(&chrome.root);
 
         let h = gtk4::Label::new(Some("My notes"));
         h.add_css_class("display");
         h.set_xalign(0.0);
         col.append(&h);
-        let count = gtk4::Label::new(Some(&format!(
-            "{} note{} on disk \u{00b7} search by title, file or content",
-            app.order.len(),
-            if app.order.len() == 1 { "" } else { "s" }
-        )));
+
+        let count = gtk4::Label::new(None);
         count.add_css_class("lede");
         count.set_xalign(0.0);
 
-        // Adding from the list: the review flow is also a place you notice you need
-        // another note. It used to be a second primary button directly under
-        // this heading *and* another in the footer; one is enough.
+        // Adding from the list: the review flow is also a place you notice you
+        // need another note. One button is enough.
         let head_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-        let add = self.key_button("+  New note", Command::NewNote, "primary");
-        add.connect_clicked({
-            let ui = self.clone();
-            move |_| ui.clone().dispatch(Action::NewNote)
-        });
-        head_row.append(&add);
+        let add = KeyButton::build(ctx, "+  New note", Command::NewNote, "primary");
+        add.on_click(ctx, |c| c.act(Action::NewNote));
+        head_row.append(&add.button);
         head_row.append(&count);
         col.append(&head_row);
 
-        // Same reason as the text view: rebuilding on every keystroke of the
-        // search box destroyed the entry mid-search.
-        let cached = self.search_entry.borrow_mut().take();
-        let search = match cached {
-            Some(e) => e,
-            None => {
-                let e = gtk4::SearchEntry::new();
-                e.set_placeholder_text(Some("Search titles and content\u{2026}"));
-                e.add_css_class("search");
-                e.connect_search_changed({
-                    let ui = self.clone();
-                    move |ent| {
-                        // Same hazard as the text view: set_text during a
-                        // rebuild re-enters this handler, and the text it sets
-                        // is the query we already have. Setting it again would
-                        // start a search that never needed to happen.
-                        if ui.app.try_borrow_mut().is_err() {
-                            return;
-                        }
-                        let text = ent.text().to_string();
-                        if ui.app.borrow().query == text {
-                            return;
-                        }
-                        ui.clone().dispatch(Action::SetQuery(text));
-                    }
-                });
-                e
+        // Kept across redraws: rebuilding it on each keystroke destroyed the
+        // entry the user was typing into.
+        let search = gtk4::SearchEntry::new();
+        search.set_placeholder_text(Some("Search titles and content\u{2026}"));
+        search.add_css_class("search");
+        search.connect_search_changed({
+            let ctx = ctx.clone();
+            move |ent| {
+                if ctx.is_quiet() {
+                    return;
+                }
+                let text = ent.text().to_string();
+                if ctx.state().query == text {
+                    return;
+                }
+                ctx.act(Action::SetQuery(text));
             }
-        };
-        if search.text().to_string() != app.query {
-            search.set_text(&app.query);
-        }
-        *self.search_entry.borrow_mut() = Some(search.clone());
+        });
         col.append(&search);
 
         let list = gtk4::ListBox::new();
         list.set_selection_mode(gtk4::SelectionMode::Single);
         list.set_vexpand(true);
         list.add_css_class("library");
-        // Without this a single click on a row selects it and nothing happens:
-        // there was no activation handler at all, so the list was a picture of
-        // your notes rather than a way into them.
+        // Without this a single click selects a row and nothing happens: there
+        // was no activation handler at all, so the list was a picture of your
+        // notes rather than a way into them.
         list.set_activate_on_single_click(true);
-        for row in app.rows.iter() {
-            let Some(doc) = app.index.get(&row.id) else { continue };
-            list.append(&self.clone().note_row(app, row, doc));
-        }
         list.connect_row_activated({
-            let ui = self.clone();
+            let ctx = ctx.clone();
             move |_, row| {
-                let i = ui.row_index(&row);
-                if let Some(id) = ui.app.borrow().rows.get(i).map(|r| r.id.clone()) {
-                    ui.clone().dispatch(Action::OpenNote(id));
+                if std::env::var_os("BATNOTES_DEBUG_UI").is_some() {
+                    eprintln!("batnotes: row activated {}", row.index());
+                }
+                let i = row.index() as usize;
+                // Bound first: the `Ref` a scrutinee holds lives through an
+                // `if let` body, and `act` needs the cell mutably.
+                let id = ctx.state().rows.get(i).map(|r| r.id.clone());
+                if let Some(id) = id {
+                    ctx.act(Action::OpenNote(id));
                 }
             }
         });
         list.connect_selected_rows_changed({
-            let ui = self.clone();
+            let ctx = ctx.clone();
             move |list| {
-                if *ui.syncing_selection.borrow() {
+                if ctx.is_quiet() {
                     return;
                 }
                 if let Some(row) = list.selected_row() {
-                    let i = ui.row_index(&row);
-                    if ui.app.borrow().selected != i {
-                        ui.clone().dispatch(Action::Select(i));
+                    let i = row.index() as usize;
+                    if ctx.state().selected != i {
+                        ctx.act(Action::Select(i));
                     }
                 }
             }
         });
-        // Show the stored selection. Clicking a row moves it, so writing it
-        // back has to be guarded or the two ends chase each other.
-        if let Some(row) = list.row_at_index(app.selected as i32) {
-            *self.syncing_selection.borrow_mut() = true;
-            list.select_row(Some(&row));
-            *self.syncing_selection.borrow_mut() = false;
-        }
 
-        if app.rows.is_empty() {
-            // The scroller used to be added regardless, so "nothing here yet"
-            // was printed underneath a full-height empty panel.
-            col.append(&self.empty_state(app));
-        } else {
-            let scroller = gtk4::ScrolledWindow::builder()
-                .child(&list)
-                .vexpand(true)
-                .hexpand(true)
-                .build();
-            scroller.add_css_class("note-surface");
-            col.append(&scroller);
-        }
+        let scroller = gtk4::ScrolledWindow::builder()
+            .child(&list)
+            .vexpand(true)
+            .hexpand(true)
+            .build();
+        scroller.add_css_class("note-surface");
+        col.append(&scroller);
+
+        // The empty state and the list take turns; both exist from the start
+        // so switching between them does not rebuild the page.
+        let empty = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
+        empty.add_css_class("empty-state");
+        empty.set_valign(gtk4::Align::Center);
+        empty.set_vexpand(true);
+        let empty_title = gtk4::Label::new(None);
+        empty_title.add_css_class("empty-title");
+        empty_title.set_xalign(0.5);
+        empty_title.set_hexpand(true);
+        empty.append(&empty_title);
+        let empty_detail = gtk4::Label::new(None);
+        empty_detail.add_css_class("subtitle");
+        empty_detail.set_wrap(true);
+        empty_detail.set_justify(gtk4::Justification::Center);
+        empty_detail.set_xalign(0.5);
+        empty_detail.set_hexpand(true);
+        empty.append(&empty_detail);
+        empty.set_visible(false);
+        col.append(&empty);
 
         let footer = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-        let up = self.key_button("\u{2191}", Command::MoveUp, "ghost");
-        up.set_tooltip_text(Some("Move the selected note up"));
-        up.connect_clicked({
-            let ui = self.clone();
-            move |_| ui.clone().dispatch(Action::MoveSelected(-1))
-        });
-        footer.append(&up);
-
-        let down = self.key_button("\u{2193}", Command::MoveDown, "ghost");
-        down.set_tooltip_text(Some("Move the selected note down"));
-        down.connect_clicked({
-            let ui = self.clone();
-            move |_| ui.clone().dispatch(Action::MoveSelected(1))
-        });
-        footer.append(&down);
+        let up = KeyButton::build(ctx, "\u{2191}", Command::MoveUp, "ghost");
+        up.button
+            .set_tooltip_text(Some("Move the selected note up"));
+        up.on_click(ctx, |c| c.act(Action::MoveSelected(-1)));
+        footer.append(&up.button);
+        let down = KeyButton::build(ctx, "\u{2193}", Command::MoveDown, "ghost");
+        down.button
+            .set_tooltip_text(Some("Move the selected note down"));
+        down.on_click(ctx, |c| c.act(Action::MoveSelected(1)));
+        footer.append(&down.button);
 
         let spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
         spacer.set_hexpand(true);
         footer.append(&spacer);
 
-        let del = self.key_button("Delete", Command::DeleteNote, "ghost");
-        del.connect_clicked({
-            let ui = self.clone();
-            move |_| ui.clone().dispatch(Action::DeleteFocused)
-        });
-        footer.append(&del);
+        let delete = KeyButton::build(ctx, "Delete", Command::DeleteNote, "ghost");
+        delete.on_click(ctx, |c| c.act(Action::DeleteFocused));
+        footer.append(&delete.button);
         col.append(&footer);
 
-        self.root.append(&col);
-    }
-
-    /// Which note a list row stands for. Rows are rebuilt whenever anything
-    /// visible changes, so the index has to be read off the widget rather than
-    /// remembered.
-    fn row_index(&self, row: &gtk4::ListBoxRow) -> usize {
-        row.index() as usize
-    }
-
-    fn empty_state(self: &Rc<Self>, app: &App) -> gtk4::Box {
-        let b = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
-        b.add_css_class("empty-state");
-        b.set_vexpand(true);
-        b.set_valign(gtk4::Align::Center);
-        let (title, detail) = if app.query.is_empty() {
-            ("No notes yet", "Press A, or use New note, to write the first one.")
-        } else {
-            (
-                "Nothing matches",
-                "Search covers titles, file names and the whole body — in Hebrew too.",
-            )
-        };
-        let t = gtk4::Label::new(Some(title));
-        t.add_css_class("empty-title");
-        col_center(&t);
-        b.append(&t);
-        let d = gtk4::Label::new(Some(detail));
-        d.add_css_class("subtitle");
-        d.set_wrap(true);
-        d.set_justify(gtk4::Justification::Center);
-        col_center(&d);
-        b.append(&d);
-        b
-    }
-
-    fn note_row(self: Rc<Self>, app: &App, row: &Row, doc: &crate::search::Doc) -> gtk4::Widget {
-        let r = gtk4::ListBoxRow::new();
-        // The class the stylesheet already described. Nothing ever added it, so
-        // rows rendered with no padding, no hover and no selection state.
-        r.add_css_class("note-row");
-        let inner = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
-
-        // The note's own direction decides how its text is laid out. A Hebrew
-        // note left-aligned and bidi-reordered against the left margin reads
-        // like a bug; the list's own order, scrollbar and delete button stay
-        // put so the list still reads as one list.
-        let rtl = doc.direction == Direction::Rtl;
-        let align = if rtl { 1.0 } else { 0.0 };
-        let head = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-        let text_col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
-        text_col.set_hexpand(true);
-        set_direction(&text_col, doc.direction);
-
-        let title = gtk4::Label::new(Some(doc.title.as_str()));
-        title.add_css_class("note-title");
-        title.set_xalign(align);
-        title.set_hexpand(true);
-        title.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-        text_col.append(&title);
-
-        let preview = match row.at {
-            Some(at) if !app.query.is_empty() => app.index.snippet(&row.id, at, 28, 42),
-            _ => app
-                .index
-                .preview_body(&row.id, app.config.preview_lines)
-                .replace('\n', "  "),
-        };
-        let p = gtk4::Label::new(Some(&preview));
-        p.add_css_class("note-preview");
-        p.set_xalign(align);
-        p.set_wrap(true);
-        p.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-        p.set_max_width_chars(90);
-        text_col.append(&p);
-
-        let meta = gtk4::Label::new(Some(&format!(
-            "{} \u{00b7} {} chars",
-            pretty_ago(&doc.path),
-            doc.content.len()
-        )));
-        meta.add_css_class("subtitle");
-        meta.set_xalign(align);
-        text_col.append(&meta);
-
-        head.append(&text_col);
-
-        // Every row carries its own delete, rather than hiding it behind a
-        // hover state that is easy to miss.
-        let del = gtk4::Button::with_label("\u{2715}");
-        del.add_css_class("flat");
-        del.add_css_class("row-delete");
-        del.set_tooltip_text(Some("Delete this note"));
-        del.set_valign(gtk4::Align::Start);
-        del.connect_clicked({
-            let ui = self.clone();
-            let target = row.id.clone();
-            move |_| ui.clone().dispatch(Action::ConfirmDelete(target.clone()))
-        });
-        head.append(&del);
-        inner.append(&head);
-
-        r.set_child(Some(&inner));
-        r.upcast::<gtk4::Widget>()
-    }
-
-    fn build_settings(self: &Rc<Self>, app: &App) {
-        let page = self.page();
-        page.set_spacing(4);
-
-        page.append(&self.chrome(app, "batnotes", true));
-
-        // One shape for the three tabs, so it is obvious they are three views
-        // of the same screen. The page below used to render General and
-        // nothing else: the Keys and Storage pages existed but were unreachable,
-        // which is where key remapping, the notes directory and the global
-        // hotkey status all lived.
-        let tabs = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-        tabs.add_css_class("tabbar");
-        for tab in ui::Tab::ALL {
-            let active = app.settings_tab == tab;
-            let b = gtk4::Button::with_label(tab.label());
-            if active {
-                b.add_css_class("tab-active");
-            } else {
-                b.add_css_class("ghost");
-            }
-            b.connect_clicked({
-                let ui = self.clone();
-                move |_| ui.clone().dispatch(Action::SelectTab(tab))
-            });
-            tabs.append(&b);
+        LibraryPage {
+            root: col,
+            chrome,
+            count,
+            add,
+            search,
+            list,
+            scroller,
+            empty,
+            empty_title,
+            empty_detail,
+            up,
+            down,
+            delete,
+            rows_key: Cell::new(0),
+            last_query: RefCell::new(String::new()),
+            last_selected: Cell::new(usize::MAX),
+            last_keys: RefCell::new(String::new()),
+            last_empty: Cell::new(None),
         }
-        page.append(&tabs);
-        page.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
+    }
 
-        let scroll = gtk4::ScrolledWindow::builder()
-            .vexpand(true)
-            .hexpand(true)
-            .build();
-        scroll.add_css_class("note-surface");
-        let page_body = match app.settings_tab {
-            ui::Tab::General => self.clone().settings_page(app),
-            ui::Tab::Keys => self.clone().keys_page(app),
-            ui::Tab::Storage => self.clone().storage_page(app),
+    fn focus_search(&self) {
+        self.search.grab_focus();
+    }
+
+    /// Put the keyboard on the list, so the arrows, Enter and Delete the hint
+    /// bar advertises actually reach it. Without this the list opened with
+    /// nothing focused and every one of those keys did nothing.
+    fn focus_list(&self) {
+        self.list.grab_focus();
+    }
+
+    fn sync(&self, ctx: &Rc<Ctx>) {
+        // Two phases on purpose. The fingerprint is cheap; turning notes into
+        // rows reads every body in the list, and doing that twenty times a
+        // second would make an idle overlay cost real work.
+        let (count_line, query, selected, key, key_sig) = {
+            let a = ctx.state();
+            let count_line = format!(
+                "{} note{} on disk \u{00b7} search by title, file or content",
+                a.order.len(),
+                if a.order.len() == 1 { "" } else { "s" }
+            );
+            let key_sig = format!(
+                "{}|{}|{}|{}|{}|{}|{}",
+                a.config.binding(Command::NewNote),
+                a.config.binding(Command::MoveUp),
+                a.config.binding(Command::MoveDown),
+                a.config.binding(Command::DeleteNote),
+                a.config.binding(Command::Back),
+                a.config.binding(Command::Settings),
+                a.config.binding(Command::FocusSearch),
+            );
+            (count_line, a.query.clone(), a.selected, library_key(&a), key_sig)
         };
-        scroll.set_child(Some(&page_body));
-        page.append(&scroll);
-        self.root.append(&page);
+
+        set_text(&self.count, &count_line);
+
+        if *self.last_keys.borrow() != key_sig {
+            *self.last_keys.borrow_mut() = key_sig;
+            let a = ctx.state();
+            self.chrome.sync(&a.config);
+            self.add.sync(&a.config);
+            self.up.sync(&a.config);
+            self.down.sync(&a.config);
+            self.delete.sync(&a.config);
+        }
+
+        if *self.last_query.borrow() != query {
+            *self.last_query.borrow_mut() = query.clone();
+            let _quiet = ctx.quiet();
+            if self.search.text().as_str() != query {
+                self.search.set_text(&query);
+            }
+        }
+
+        if self.rows_key.get() != key {
+            self.rows_key.set(key);
+            let models = self.models(ctx);
+            self.rebuild_rows(ctx, &models);
+            self.sync_empty(&query, models.is_empty());
+        }
+
+        if self.last_selected.get() != selected {
+            self.last_selected.set(selected);
+            self.apply_selection(ctx, selected);
+        }
     }
 
-    fn settings_page(self: &Rc<Self>, app: &App) -> gtk4::Box {
-        let b = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-        b.add_css_class("settings");
-
-        // The desktop being dark must not decide what this window looks like:
-        // the app paints its own colours either way, so the choice is explicit.
-        b.append(&setting_row(
-            "Appearance",
-            "Light or dark, independent of your desktop theme",
-            segmented(
-                &["Light", "Dark"],
-                match app.config.theme {
-                    config::Theme::Light => 0,
-                    config::Theme::Dark => 1,
-                },
-                {
-                    let ui = self.clone();
-                    Rc::new(move |i| {
-                        let t = if i == 1 { config::Theme::Dark } else { config::Theme::Light };
-                        ui.clone().dispatch(Action::SetTheme(t));
-                    })
-                },
-            ),
-        ));
-
-        // F20 asked for this and it was only reachable from the keyboard.
-        b.append(&setting_row(
-            "Preview lines",
-            &format!("Each note shows {} lines in the list", app.config.preview_lines),
-            {
-                let ui = self.clone();
-                let box_ = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-                for delta in [-1i32, 1] {
-                    let b = gtk4::Button::with_label(if delta < 0 { "\u{2212}" } else { "+" });
-                    b.add_css_class("ghost");
-                    b.set_sensitive((app.config.preview_lines as i32 + delta).clamp(1, 8) != app.config.preview_lines as i32);
-                    let n = (app.config.preview_lines as i32 + delta).clamp(1, 8) as usize;
-                    let uic = ui.clone();
-                    b.connect_clicked(move |_| uic.clone().dispatch(Action::SetPreviewLines(n)));
-                    box_.append(&b);
-                }
-                let l = gtk4::Label::new(Some(&app.config.preview_lines.to_string()));
-                l.add_css_class("kbd");
-                l.set_valign(gtk4::Align::Center);
-                box_.append(&l);
-                box_.upcast::<gtk4::Widget>()
-            },
-        ));
-
-        b.append(&setting_row(
-            "Default direction",
-            "Starting direction for new notes",
-            segmented(
-                &["LTR", "RTL"],
-                if app.config.default_direction == Direction::Rtl { 1 } else { 0 },
-                {
-                    let ui = self.clone();
-                    Rc::new(move |i| {
-                        let d = if i == 1 { Direction::Rtl } else { Direction::Ltr };
-                        ui.clone().dispatch(Action::SetDefaultDirection(d));
-                    })
-                },
-            ),
-        ));
-
-        b.append(&setting_row(
-            "When focus is lost",
-            "Unsaved writing is never discarded silently",
-            segmented(
-                &[FocusLoss::AutoHide.label(), FocusLoss::Prompt.label(), FocusLoss::Never.label()],
-                [FocusLoss::AutoHide, FocusLoss::Prompt, FocusLoss::Never]
-                    .iter()
-                    .position(|f| *f == app.config.focus_loss)
-                    .unwrap_or(0),
-                {
-                    let ui = self.clone();
-                    Rc::new(move |i| {
-                        let f = [FocusLoss::AutoHide, FocusLoss::Prompt, FocusLoss::Never][i];
-                        ui.clone().dispatch(Action::SetFocusLoss(f));
-                    })
-                },
-            ),
-        ));
-
-        b.append(&setting_row(
-            "fsync before atomic rename",
-            "Slower saves, no data loss on power cut",
-            {
-                let ui = self.clone();
-                let s = gtk4::Switch::new();
-                s.set_active(app.config.fsync);
-                let uic = ui.clone();
-                s.connect_state_set(move |_, v| {
-                    uic.clone().dispatch(Action::SetFsync(v));
-                    glib::Propagation::Proceed
-                });
-                s.upcast::<gtk4::Widget>()
-            },
-        ));
-
-        b.append(&setting_row(
-            "Keep the overlay above other windows",
-            "So typing underneath does not bury what you are writing",
-            {
-                let ui = self.clone();
-                let s = gtk4::Switch::new();
-                s.set_active(app.config.keep_above);
-                let uic = ui.clone();
-                s.connect_state_set(move |_, v| {
-                    uic.clone().dispatch(Action::SetKeepAbove(v));
-                    glib::Propagation::Proceed
-                });
-                s.upcast::<gtk4::Widget>()
-            },
-        ));
-
-        b.append(&setting_row(
-            "Use the XDG GlobalShortcuts portal",
-            "Off by default — it crashes the portal daemon on some desktops",
-            {
-                let ui = self.clone();
-                let s = gtk4::Switch::new();
-                s.set_active(app.config.use_portal);
-                let uic = ui.clone();
-                s.connect_state_set(move |_, v| {
-                    uic.clone().dispatch(Action::SetUsePortal(v));
-                    glib::Propagation::Proceed
-                });
-                s.upcast::<gtk4::Widget>()
-            },
-        ));
-        b
+    /// Read the visible notes into rows. Called only when the fingerprint of
+    /// the list has changed.
+    fn models(&self, ctx: &Rc<Ctx>) -> Vec<RowModel> {
+        let a = ctx.state();
+        a.rows
+            .iter()
+            .filter_map(|row| {
+                let doc = a.index.get(&row.id)?;
+                let preview = match row.at {
+                    Some(at) if !a.query.is_empty() => a.index.snippet(&row.id, at, 28, 42),
+                    _ => a
+                        .index
+                        .preview_body(&row.id, a.config.preview_lines)
+                        .replace('\n', "  "),
+                };
+                Some(RowModel {
+                    id: row.id.clone(),
+                    title: doc.title.as_str().to_string(),
+                    preview,
+                    meta: format!(
+                        "{} \u{00b7} {} chars",
+                        pretty_ago(&doc.path),
+                        doc.content.chars().count()
+                    ),
+                    rtl: doc.direction == Direction::Rtl,
+                })
+            })
+            .collect()
     }
 
-    fn keys_page(self: Rc<Self>, app: &App) -> gtk4::Box {
-        let b = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-        let list = gtk4::ListBox::new();
-        list.add_css_class("keys");
-        for cmd in config::ALL_COMMANDS.iter().copied() {
-            let conflict = app.conflicts.contains(&cmd);
-            let row = gtk4::ListBoxRow::new();
-            row.add_css_class("keys-row");
-            let inner = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-
-            let l = gtk4::Label::new(Some(cmd.label()));
-            l.set_xalign(0.0);
-            // The command keeps its natural width and the description takes the
-            // slack, so the keys stay in one column and the description is not
-            // squeezed into two short lines.
-            l.set_hexpand(false);
-            l.set_wrap(true);
-            l.set_valign(gtk4::Align::Center);
-            inner.append(&l);
-            let detail = gtk4::Label::new(Some(cmd.detail()));
-            detail.add_css_class("subtitle");
-            detail.set_xalign(0.0);
-            detail.set_hexpand(true);
-            detail.set_wrap(true);
-            detail.set_valign(gtk4::Align::Center);
-            inner.append(&detail);
-
-            let cap = if app.recording == Some(cmd) {
-                let l = gtk4::Label::new(Some("press keys…"));
-                l.add_css_class("kbd");
-                l.set_valign(gtk4::Align::Center);
-                l
+    /// The list and the empty state take turns. "Nothing here yet" used to sit
+    /// underneath a full-height empty panel, so it read as a footnote to a
+    /// blank area.
+    fn sync_empty(&self, query: &str, is_empty: bool) {
+        if self.last_empty.get() == Some(is_empty) {
+            return;
+        }
+        self.last_empty.set(Some(is_empty));
+        set_visible(&self.scroller, !is_empty);
+        set_visible(&self.empty, is_empty);
+        if is_empty {
+            let (title, detail) = if query.is_empty() {
+                ("No notes yet", "Press A, or use New note, to write the first one.")
             } else {
-                keycap(&app.config.binding(cmd))
+                (
+                    "Nothing matches",
+                    "Search covers titles, file names and the whole body \u{2014} in Hebrew too.",
+                )
             };
-            if conflict {
-                cap.add_css_class("conflict");
-            }
-            inner.append(&cap);
-
-            let rec = gtk4::Button::with_label("Record");
-            rec.add_css_class("ghost");
-            rec.set_valign(gtk4::Align::Center);
-            rec.connect_clicked({
-                let ui = self.clone();
-                move |_| {
-                    ui.app.borrow_mut().recording = Some(cmd);
-                    ui.clone().render_all();
-                }
-            });
-            inner.append(&rec);
-
-            row.set_child(Some(&inner));
-            if conflict {
-                row.add_css_class("conflict");
-            }
-            list.append(&row);
+            set_text(&self.empty_title, title);
+            set_text(&self.empty_detail, detail);
         }
-        // The second global key is a config field, not a command, so the loop
-        // above cannot render it. It was therefore unviewable and uneditable
-        // while being a real entry point.
-        list.append(&self.notes_hotkey_row(app));
-
-        b.append(&list);
-
-        // The global trigger is registered once, at startup. If what is
-        // configured no longer matches what the compositor is holding, say so:
-        // otherwise every button in the app advertises a shortcut that does
-        // nothing yet.
-        if app.trigger_restart_pending {
-            let n = gtk4::Label::new(Some(
-                "The global keys changed, but the compositor still holds the old ones. \
-                 They take effect the next time batnotes starts.",
-            ));
-            n.add_css_class("warn");
-            n.set_wrap(true);
-            n.set_xalign(0.0);
-            b.append(&n);
-        }
-
-        let reset = gtk4::Button::with_label("Reset all bindings");
-        reset.add_css_class("ghost");
-        reset.connect_clicked({
-            let ui = self.clone();
-            move |_| ui.clone().dispatch(Action::ResetBindings)
-        });
-        b.append(&reset);
-
-        let ok = app.hotkey.status.trigger_confirmed;
-        // Without a confirmed trigger the global key does nothing, and that
-        // used to be stated only here — on a tab that could not be opened.
-        if !ok {
-            let warn = gtk4::Label::new(Some(
-                "The global key is not active yet. Until it is, open batnotes from your app launcher.",
-            ));
-            warn.add_css_class("notice-text");
-            warn.set_wrap(true);
-            warn.set_xalign(0.0);
-            b.append(&warn);
-        }
-        let detail = gtk4::Label::new(Some(&format!(
-            "{} — {}",
-            app.hotkey.status.backend.label(),
-            app.hotkey.status.detail
-        )));
-        detail.add_css_class(if ok { "ok" } else { "warn" });
-        detail.set_wrap(true);
-        detail.set_xalign(0.0);
-        b.append(&detail);
-
-        if !ok {
-            let apply = gtk4::Button::with_label("Apply desktop shortcut");
-            apply.add_css_class("primary");
-            apply.connect_clicked({
-                let ui = self.clone();
-                move |_| ui.clone().dispatch(Action::ApplyHotkey)
-            });
-            b.append(&apply);
-        }
-        b
     }
 
-    /// The "open my notes" global key, which lives in the config rather than
-    /// in the bindings table.
-    fn notes_hotkey_row(self: &Rc<Self>, app: &App) -> gtk4::ListBoxRow {
+    fn rebuild_rows(&self, ctx: &Rc<Ctx>, models: &[RowModel]) {
+        while let Some(c) = self.list.first_child() {
+            self.list.remove(&c);
+        }
+        if std::env::var_os("BATNOTES_DEBUG_UI").is_some() {
+            eprintln!("batnotes: rows rebuilt n={}", models.len());
+        }
+        for m in models {
+            self.list.append(&note_row(ctx, m));
+        }
+        // A rebuilt list has no selection; force it back on.
+        self.last_selected.set(usize::MAX);
+    }
+
+    fn apply_selection(&self, ctx: &Rc<Ctx>, selected: usize) {
+        let _quiet = ctx.quiet();
+        match self.list.row_at_index(selected as i32) {
+            Some(row) => self.list.select_row(Some(&row)),
+            None => self.list.unselect_all(),
+        }
+        // The row class, not GTK's own selection colour, is what the sheet
+        // styles — the theme's blue would be the only foreign colour on screen.
+        let mut i = 0;
+        while let Some(row) = self.list.row_at_index(i) {
+            set_class(&row, "selected", i as usize == selected);
+            i += 1;
+        }
+    }
+}
+
+/// Fingerprint of everything the rows are built from.
+///
+/// Notes are files, and a save replaces the whole index, so the index pointer
+/// stands in for "some note's content changed". The minute bucket lets the
+/// "3m ago" lines age without re-reading anything else.
+fn library_key(a: &App) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (std::sync::Arc::as_ptr(&a.index) as usize).hash(&mut h);
+    a.query.hash(&mut h);
+    a.config.preview_lines.hash(&mut h);
+    a.rows.len().hash(&mut h);
+    for r in &a.rows {
+        r.id.hash(&mut h);
+        r.at.hash(&mut h);
+    }
+    a.order.len().hash(&mut h);
+    let minute = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() / 60)
+        .unwrap_or(0);
+    minute.hash(&mut h);
+    h.finish()
+}
+
+/// One note in the list.
+fn note_row(ctx: &Rc<Ctx>, model: &RowModel) -> gtk4::ListBoxRow {
+    let r = gtk4::ListBoxRow::new();
+    // The class the stylesheet already described. Nothing ever added it, so
+    // rows rendered with no padding, no hover and no selection state.
+    r.add_css_class("note-row");
+    let inner = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+
+    // The note's own direction decides how its text is laid out. A Hebrew note
+    // left-aligned and bidi-reordered against the left margin reads like a
+    // bug; the list's own order, scrollbar and delete button stay put so the
+    // list still reads as one list.
+    let align = if model.rtl { 1.0 } else { 0.0 };
+    let head = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let text_col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+    text_col.set_hexpand(true);
+    set_direction(&text_col, if model.rtl { Direction::Rtl } else { Direction::Ltr });
+
+    let title = gtk4::Label::new(Some(&model.title));
+    title.add_css_class("note-title");
+    title.set_xalign(align);
+    title.set_hexpand(true);
+    title.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+    text_col.append(&title);
+
+    let p = gtk4::Label::new(Some(&model.preview));
+    p.add_css_class("note-preview");
+    p.set_xalign(align);
+    p.set_wrap(true);
+    p.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+    p.set_max_width_chars(90);
+    text_col.append(&p);
+
+    let meta = gtk4::Label::new(Some(&model.meta));
+    meta.add_css_class("subtitle");
+    meta.set_xalign(align);
+    text_col.append(&meta);
+
+    head.append(&text_col);
+
+    // Every row carries its own delete, rather than hiding it behind a hover
+    // state that is easy to miss.
+    let del = gtk4::Button::with_label("\u{2715}");
+    del.add_css_class("flat");
+    del.add_css_class("row-delete");
+    del.set_tooltip_text(Some("Delete this note"));
+    del.set_valign(gtk4::Align::Start);
+    del.connect_clicked({
+        let ctx = ctx.clone();
+        let id = model.id.clone();
+        move |_| ctx.act(Action::ConfirmDelete(id.clone()))
+    });
+    head.append(&del);
+    inner.append(&head);
+
+    r.set_child(Some(&inner));
+    r
+}
+
+// ---- settings --------------------------------------------------------------
+
+/// One rebindable command in the Keys tab.
+struct KeyRow {
+    row: gtk4::ListBoxRow,
+    cap: gtk4::Label,
+    cmd: Command,
+}
+
+impl KeyRow {
+    fn build(ctx: &Rc<Ctx>, cmd: Command) -> KeyRow {
         let row = gtk4::ListBoxRow::new();
         row.add_css_class("keys-row");
         let inner = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
 
-        let l = gtk4::Label::new(Some("Go straight to My notes"));
-        l.set_xalign(0.0);
-        l.set_hexpand(true);
-        l.set_wrap(true);
-        l.set_valign(gtk4::Align::Center);
-        inner.append(&l);
+        let label = gtk4::Label::new(Some(cmd.label()));
+        label.set_xalign(0.0);
+        // The command keeps its natural width and the description takes the
+        // slack, so the keys stay in one column and the description is not
+        // squeezed into two short lines.
+        label.set_hexpand(false);
+        label.set_wrap(true);
+        label.set_valign(gtk4::Align::Center);
+        inner.append(&label);
 
-        let detail = gtk4::Label::new(Some("Global. Opens the list without capturing."));
+        let detail = gtk4::Label::new(Some(cmd.detail()));
         detail.add_css_class("subtitle");
         detail.set_xalign(0.0);
         detail.set_hexpand(true);
@@ -1498,94 +1776,571 @@ impl Ui {
         detail.set_valign(gtk4::Align::Center);
         inner.append(&detail);
 
-        // Two globals on one key means one of them never fires.
-        let clash = HotkeySpec::parse(&app.config.notes_hotkey)
-            .ok()
-            .zip(HotkeySpec::parse(&app.config.binding(Command::Invoke)).ok())
-            .map(|(a, b)| a.normalised() == b.normalised())
-            .unwrap_or(false);
-        let cap = keycap(&app.config.notes_hotkey);
-        if clash {
-            cap.add_css_class("conflict");
-        }
+        let cap = keycap("");
         inner.append(&cap);
 
         let rec = gtk4::Button::with_label("Record");
         rec.add_css_class("ghost");
         rec.set_valign(gtk4::Align::Center);
+        rec.set_tooltip_text(Some("Press the new key combination"));
         rec.connect_clicked({
-            let ui = self.clone();
+            let ctx = ctx.clone();
             move |_| {
-                let mut app = ui.app.borrow_mut();
-                app.recording = Some(Command::OpenLibrary);
-                app.recording_global = true;
-                drop(app);
-                ui.clone().render_all();
+                {
+                    let mut a = ctx.app.borrow_mut();
+                    a.recording = Some(cmd);
+                    a.recording_global = false;
+                }
+                ctx.refresh();
             }
         });
         inner.append(&rec);
 
         row.set_child(Some(&inner));
-        if clash {
-            row.add_css_class("conflict");
-        }
-        row
+        KeyRow { row, cap, cmd }
     }
+}
 
-    fn storage_page(self: Rc<Self>, app: &App) -> gtk4::Box {
-        let b = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
-        let path = gtk4::Label::new(Some(&app.config.notes_dir.display().to_string()));
-        path.add_css_class("mono");
-        path.set_xalign(0.0);
-        path.set_selectable(true);
-        b.append(&path);
+struct SettingsPage {
+    root: gtk4::Box,
+    chrome: Chrome,
+    tabs: Vec<gtk4::Button>,
+    stack: gtk4::Stack,
 
-        let stats = gtk4::Label::new(Some(&format!(
-            "{} note files · {:.1} KB on disk",
-            app.order.len(),
-            app.total_bytes as f64 / 1024.0
-        )));
-        stats.add_css_class("subtitle");
-        stats.set_xalign(0.0);
-        b.append(&stats);
+    // General
+    theme: Segmented,
+    preview_value: gtk4::Label,
+    preview_minus: gtk4::Button,
+    preview_plus: gtk4::Button,
+    default_dir: Segmented,
+    focus_loss: Segmented,
+    fsync: gtk4::Switch,
+    keep_above: gtk4::Switch,
+    use_portal: gtk4::Switch,
 
+    // Keys
+    key_rows: Vec<KeyRow>,
+    notes_row: gtk4::ListBoxRow,
+    notes_cap: gtk4::Label,
+    restart_note: gtk4::Label,
+    hotkey_state: gtk4::Label,
+    hotkey_warn: gtk4::Label,
+    apply: gtk4::Button,
+
+    // Storage
+    storage_path: gtk4::Label,
+    storage_stats: gtk4::Label,
+
+    last_keys: RefCell<String>,
+}
+
+impl SettingsPage {
+    fn build(ctx: &Rc<Ctx>) -> SettingsPage {
+        let root = page();
+        root.set_spacing(4);
+
+        let chrome = Chrome::build(ctx, "batnotes", true);
+        root.append(&chrome.root);
+
+        // One shape for the three tabs, so it is obvious they are three views
+        // of the same screen.
+        let tabs_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        tabs_box.add_css_class("tabbar");
+        let mut tabs = Vec::new();
+        for tab in ui::Tab::ALL {
+            let b = gtk4::Button::with_label(tab.label());
+            b.add_css_class("ghost");
+            b.connect_clicked({
+                let ctx = ctx.clone();
+                move |_| ctx.act(Action::SelectTab(tab))
+            });
+            tabs_box.append(&b);
+            tabs.push(b);
+        }
+        root.append(&tabs_box);
+        root.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
+
+        let stack = gtk4::Stack::new();
+        stack.set_vexpand(true);
+        stack.set_transition_type(gtk4::StackTransitionType::None);
+        stack.set_hhomogeneous(false);
+        stack.set_vhomogeneous(false);
+
+        // --- General ---
+        let general = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        general.add_css_class("settings");
+
+        // The desktop being dark must not decide what this window looks like:
+        // the app paints its own colours either way, so the choice is explicit.
+        let theme = Segmented::build(ctx, &["Light", "Dark"], |i| {
+            Action::SetTheme(if i == 1 { config::Theme::Dark } else { config::Theme::Light })
+        });
+        general.append(&setting_row(
+            "Appearance",
+            "Light or dark, independent of your desktop theme",
+            theme.root.clone().upcast::<gtk4::Widget>(),
+        ));
+
+        // F20 asked for this and it was only reachable from the keyboard.
+        let preview_value = gtk4::Label::new(Some("3"));
+        preview_value.add_css_class("kbd");
+        preview_value.set_valign(gtk4::Align::Center);
+        let preview_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        let preview_minus = gtk4::Button::with_label("\u{2212}");
+        preview_minus.add_css_class("ghost");
+        preview_minus.connect_clicked({
+            let ctx = ctx.clone();
+            move |_| {
+                let n = ctx.state().config.preview_lines.saturating_sub(1).max(1);
+                ctx.act(Action::SetPreviewLines(n));
+            }
+        });
+        preview_box.append(&preview_minus);
+        preview_box.append(&preview_value);
+        let preview_plus = gtk4::Button::with_label("+");
+        preview_plus.add_css_class("ghost");
+        preview_plus.connect_clicked({
+            let ctx = ctx.clone();
+            move |_| {
+                let n = (ctx.state().config.preview_lines + 1).min(8);
+                ctx.act(Action::SetPreviewLines(n));
+            }
+        });
+        preview_box.append(&preview_plus);
+        general.append(&setting_row(
+            "Preview lines",
+            "How much of each note the list shows",
+            preview_box.upcast::<gtk4::Widget>(),
+        ));
+
+        let default_dir = Segmented::build(ctx, &["LTR", "RTL"], |i| {
+            Action::SetDefaultDirection(if i == 1 { Direction::Rtl } else { Direction::Ltr })
+        });
+        general.append(&setting_row(
+            "Default direction",
+            "Starting direction for new notes",
+            default_dir.root.clone().upcast::<gtk4::Widget>(),
+        ));
+
+        let focus_loss = Segmented::build(
+            ctx,
+            &[FocusLoss::AutoHide.label(), FocusLoss::Prompt.label(), FocusLoss::Never.label()],
+            |i| Action::SetFocusLoss([FocusLoss::AutoHide, FocusLoss::Prompt, FocusLoss::Never][i]),
+        );
+        general.append(&setting_row(
+            "When focus is lost",
+            "Unsaved writing is never discarded silently",
+            focus_loss.root.clone().upcast::<gtk4::Widget>(),
+        ));
+
+        let fsync = switch(ctx, Action::SetFsync);
+        general.append(&setting_row(
+            "fsync before atomic rename",
+            "Slower saves, no data loss on power cut",
+            fsync.clone().upcast::<gtk4::Widget>(),
+        ));
+
+        let keep_above = switch(ctx, Action::SetKeepAbove);
+        general.append(&setting_row(
+            "Keep the overlay above other windows",
+            "So typing underneath does not bury what you are writing",
+            keep_above.clone().upcast::<gtk4::Widget>(),
+        ));
+
+        let use_portal = switch(ctx, Action::SetUsePortal);
+        general.append(&setting_row(
+            "Use the XDG GlobalShortcuts portal",
+            "Off by default \u{2014} it crashes the portal daemon on some desktops",
+            use_portal.clone().upcast::<gtk4::Widget>(),
+        ));
+
+        // --- Keys ---
+        let keys = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+        let list = gtk4::ListBox::new();
+        list.add_css_class("keys");
+        let mut key_rows = Vec::new();
+        for cmd in config::ALL_COMMANDS.iter().copied() {
+            let row = KeyRow::build(ctx, cmd);
+            list.append(&row.row);
+            key_rows.push(row);
+        }
+        // The second global key is a config field, not a command, so the loop
+        // above cannot render it — and while it was unrenderable it was also
+        // uneditable, despite being a real entry point.
+        let (notes_row, notes_cap) = notes_hotkey_row(ctx);
+        list.append(&notes_row);
+        let key_scroller = gtk4::ScrolledWindow::builder()
+            .child(&list)
+            .vexpand(true)
+            .hexpand(true)
+            .build();
+        key_scroller.add_css_class("note-surface");
+        keys.append(&key_scroller);
+
+        let reset = gtk4::Button::with_label("Reset all bindings");
+        reset.add_css_class("ghost");
+        reset.connect_clicked({
+            let ctx = ctx.clone();
+            move |_| ctx.act(Action::ResetBindings)
+        });
+        keys.append(&reset);
+
+        // The global trigger is registered once, at startup. If what is
+        // configured no longer matches what the compositor is holding, say so:
+        // otherwise every button in the app advertises a shortcut that does
+        // nothing yet.
+        let restart_note = gtk4::Label::new(Some(
+            "The global keys changed, but the compositor still holds the old ones. \
+             They take effect the next time batnotes starts.",
+        ));
+        restart_note.add_css_class("warn");
+        restart_note.set_wrap(true);
+        restart_note.set_xalign(0.0);
+        restart_note.set_visible(false);
+        keys.append(&restart_note);
+
+        let hotkey_warn = gtk4::Label::new(Some(
+            "The global key is not active yet. Until it is, open batnotes from your app launcher.",
+        ));
+        hotkey_warn.add_css_class("notice-text");
+        hotkey_warn.set_wrap(true);
+        hotkey_warn.set_xalign(0.0);
+        hotkey_warn.set_visible(false);
+        keys.append(&hotkey_warn);
+
+        let hotkey_state = gtk4::Label::new(None);
+        hotkey_state.add_css_class("ok");
+        hotkey_state.set_wrap(true);
+        hotkey_state.set_xalign(0.0);
+        keys.append(&hotkey_state);
+
+        let apply = gtk4::Button::with_label("Apply desktop shortcut");
+        apply.add_css_class("primary");
+        apply.set_halign(gtk4::Align::Start);
+        apply.set_visible(false);
+        apply.connect_clicked({
+            let ctx = ctx.clone();
+            move |_| ctx.act(Action::ApplyHotkey)
+        });
+        keys.append(&apply);
+
+        // --- Storage ---
+        let storage = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
+        let storage_path = gtk4::Label::new(None);
+        storage_path.add_css_class("mono");
+        storage_path.set_xalign(0.0);
+        storage_path.set_selectable(true);
+        storage.append(&storage_path);
+        let storage_stats = gtk4::Label::new(None);
+        storage_stats.add_css_class("subtitle");
+        storage_stats.set_xalign(0.0);
+        storage.append(&storage_stats);
         let note = gtk4::Label::new(Some(
             "order.toml holds the order. The .txt files are the truth.",
         ));
         note.add_css_class("subtitle");
         note.set_wrap(true);
         note.set_xalign(0.0);
-        b.append(&note);
+        storage.append(&note);
 
         let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-        let imp = gtk4::Button::with_label("Import .txt");
-        imp.add_css_class("ghost");
-        imp.connect_clicked({
-            let ui = self.clone();
-            move |_| ui.clone().dispatch(Action::ImportNotes)
-        });
-        row.append(&imp);
-        let reb = gtk4::Button::with_label("Rebuild index");
-        reb.add_css_class("ghost");
-        reb.connect_clicked({
-            let ui = self.clone();
-            move |_| ui.clone().dispatch(Action::RebuildIndex)
-        });
-        row.append(&reb);
-        let open = gtk4::Button::with_label("Open folder");
-        open.add_css_class("ghost");
-        open.connect_clicked({
-            let ui = self.clone();
-            move |_| ui.clone().dispatch(Action::OpenNotesDir)
-        });
-        row.append(&open);
-        b.append(&row);
-        b
+        let button = |text: &str, act: Action| {
+            let b = gtk4::Button::with_label(text);
+            b.add_css_class("ghost");
+            b.connect_clicked({
+                let ctx = ctx.clone();
+                move |_| ctx.act(act.clone())
+            });
+            row.append(&b);
+        };
+        button("Import .txt", Action::ImportNotes);
+        button("Rebuild index", Action::RebuildIndex);
+        button("Open folder", Action::OpenNotesDir);
+        storage.append(&row);
+
+        for (name, child) in [
+            ("general", general.upcast::<gtk4::Widget>()),
+            ("keys", keys.upcast::<gtk4::Widget>()),
+            ("storage", storage.upcast::<gtk4::Widget>()),
+        ] {
+            let scroller = gtk4::ScrolledWindow::builder()
+                .child(&child)
+                .vexpand(true)
+                .hexpand(true)
+                .build();
+            scroller.add_css_class("note-surface");
+            stack.add_named(&scroller, Some(name));
+        }
+        root.append(&stack);
+
+        SettingsPage {
+            root,
+            chrome,
+            tabs,
+            stack,
+            theme,
+            preview_value,
+            preview_minus,
+            preview_plus,
+            default_dir,
+            focus_loss,
+            fsync,
+            keep_above,
+            use_portal,
+            key_rows,
+            notes_row,
+            notes_cap,
+            restart_note,
+            hotkey_state,
+            hotkey_warn,
+            apply,
+            storage_path,
+            storage_stats,
+            last_keys: RefCell::new(String::new()),
+        }
     }
 
-    // ---- input ---------------------------------------------------------------
+    fn sync(&self, ctx: &Rc<Ctx>) {
+        let key_sig = {
+            let a = ctx.state();
+            format!(
+                "{}|{}|{}|{}",
+                a.config.binding(Command::Back),
+                a.config.binding(Command::Settings),
+                a.config.binding(Command::Invoke),
+                config::ALL_COMMANDS.len()
+            )
+        };
+        if *self.last_keys.borrow() != key_sig {
+            *self.last_keys.borrow_mut() = key_sig;
+            self.chrome.sync(&ctx.state().config);
+        }
 
-    fn wire_keys(self: Rc<Self>) {
+        self.sync_tabs(ctx);
+        self.sync_general(ctx);
+        self.sync_keys(ctx);
+        self.sync_storage(ctx);
+    }
+
+    fn sync_tabs(&self, ctx: &Rc<Ctx>) {
+        let tab = ctx.state().settings_tab;
+        for (i, b) in self.tabs.iter().enumerate() {
+            let active = ui::Tab::ALL[i] == tab;
+            set_class(b, "tab-active", active);
+            set_class(b, "ghost", !active);
+        }
+        let name = match tab {
+            ui::Tab::General => "general",
+            ui::Tab::Keys => "keys",
+            ui::Tab::Storage => "storage",
+        };
+        if self.stack.visible_child_name().as_deref() != Some(name) {
+            self.stack.set_visible_child_name(name);
+        }
+    }
+
+    fn sync_general(&self, ctx: &Rc<Ctx>) {
+        let (theme, lines, dir, focus, fsync, keep, portal) = {
+            let a = ctx.state();
+            (
+                a.config.theme,
+                a.config.preview_lines,
+                a.config.default_direction,
+                a.config.focus_loss,
+                a.config.fsync,
+                a.config.keep_above,
+                a.config.use_portal,
+            )
+        };
+        // Writing widget state emits the very signals these switches listen
+        // for; the quiet scope marks the write as ours.
+        let _quiet = ctx.quiet();
+        self.theme.set(if theme == config::Theme::Dark { 1 } else { 0 });
+        set_text(&self.preview_value, &lines.to_string());
+        self.preview_minus.set_sensitive(lines > 1);
+        self.preview_plus.set_sensitive(lines < 8);
+        self.default_dir
+            .set(if dir == Direction::Rtl { 1 } else { 0 });
+        self.focus_loss.set(
+            [FocusLoss::AutoHide, FocusLoss::Prompt, FocusLoss::Never]
+                .iter()
+                .position(|f| *f == focus)
+                .unwrap_or(0),
+        );
+        set_switch(&self.fsync, fsync);
+        set_switch(&self.keep_above, keep);
+        set_switch(&self.use_portal, portal);
+    }
+
+    fn sync_keys(&self, ctx: &Rc<Ctx>) {
+        let (recording, recording_global, conflicts, restart, ok, backend, detail, notes_key, notes_clash) = {
+            let a = ctx.state();
+            let notes_clash = HotkeySpec::parse(&a.config.notes_hotkey)
+                .ok()
+                .zip(HotkeySpec::parse(&a.config.binding(Command::Invoke)).ok())
+                .map(|(x, y)| x.normalised() == y.normalised())
+                .unwrap_or(false);
+            (
+                a.recording,
+                a.recording_global,
+                a.conflicts.clone(),
+                a.trigger_restart_pending,
+                a.hotkey.status.trigger_confirmed,
+                a.hotkey.status.backend.label(),
+                a.hotkey.status.detail.clone(),
+                a.config.notes_hotkey.clone(),
+                notes_clash,
+            )
+        };
+
+        let a = ctx.state();
+        for kr in &self.key_rows {
+            let is_recording = recording == Some(kr.cmd) && !recording_global;
+            let text = if is_recording {
+                "press keys\u{2026}".to_string()
+            } else {
+                ui::pretty_key(&a.config.binding(kr.cmd))
+            };
+            set_text(&kr.cap, &text);
+            let conflict = conflicts.contains(&kr.cmd);
+            set_class(&kr.cap, "conflict", conflict);
+            set_class(&kr.row, "conflict", conflict);
+        }
+        drop(a);
+
+        let notes_text = if recording_global {
+            "press keys\u{2026}".to_string()
+        } else {
+            ui::pretty_key(&notes_key)
+        };
+        set_text(&self.notes_cap, &notes_text);
+        set_class(&self.notes_cap, "conflict", notes_clash);
+        set_class(&self.notes_row, "conflict", notes_clash);
+
+        set_visible(&self.restart_note, restart);
+        set_visible(&self.hotkey_warn, !ok);
+        set_visible(&self.apply, !ok);
+        set_text(&self.hotkey_state, &format!("{backend} \u{2014} {detail}"));
+        set_class(&self.hotkey_state, "ok", ok);
+        set_class(&self.hotkey_state, "warn", !ok);
+    }
+
+    fn sync_storage(&self, ctx: &Rc<Ctx>) {
+        let (dir, count, bytes) = {
+            let a = ctx.state();
+            (
+                a.config.notes_dir.display().to_string(),
+                a.order.len(),
+                a.total_bytes,
+            )
+        };
+        set_text(&self.storage_path, &dir);
+        set_text(
+            &self.storage_stats,
+            &format!("{count} note files \u{00b7} {:.1} KB on disk", bytes as f64 / 1024.0),
+        );
+    }
+}
+
+/// A labelled on/off control. `set_active` from sync would otherwise be read
+/// as the user flipping the switch.
+fn switch(ctx: &Rc<Ctx>, action: impl Fn(bool) -> Action + 'static) -> gtk4::Switch {
+    let s = gtk4::Switch::new();
+    s.set_valign(gtk4::Align::Center);
+    s.connect_state_set({
+        let ctx = ctx.clone();
+        move |_, v| {
+            if ctx.is_quiet() {
+                return glib::Propagation::Stop;
+            }
+            ctx.act(action(v));
+            glib::Propagation::Proceed
+        }
+    });
+    s
+}
+
+fn set_switch(s: &gtk4::Switch, v: bool) {
+    if s.is_active() != v {
+        s.set_active(v);
+    }
+}
+
+/// The "open my notes" global key, which lives in the config rather than in
+/// the bindings table.
+fn notes_hotkey_row(ctx: &Rc<Ctx>) -> (gtk4::ListBoxRow, gtk4::Label) {
+    let row = gtk4::ListBoxRow::new();
+    row.add_css_class("keys-row");
+    let inner = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+
+    let label = gtk4::Label::new(Some("Go straight to My notes"));
+    label.set_xalign(0.0);
+    label.set_hexpand(true);
+    label.set_wrap(true);
+    label.set_valign(gtk4::Align::Center);
+    inner.append(&label);
+
+    let detail = gtk4::Label::new(Some("Global. Opens the list without capturing."));
+    detail.add_css_class("subtitle");
+    detail.set_xalign(0.0);
+    detail.set_hexpand(true);
+    detail.set_wrap(true);
+    detail.set_valign(gtk4::Align::Center);
+    inner.append(&detail);
+
+    let cap = keycap("");
+    inner.append(&cap);
+
+    let rec = gtk4::Button::with_label("Record");
+    rec.add_css_class("ghost");
+    rec.set_valign(gtk4::Align::Center);
+    rec.set_tooltip_text(Some("Press the new key combination"));
+    rec.connect_clicked({
+        let ctx = ctx.clone();
+        move |_| {
+            {
+                let mut a = ctx.app.borrow_mut();
+                a.recording = Some(Command::OpenLibrary);
+                a.recording_global = true;
+            }
+            ctx.refresh();
+        }
+    });
+    inner.append(&rec);
+
+    row.set_child(Some(&inner));
+    (row, cap)
+}
+
+/// A settings line: what it does on the left, the control on the right.
+fn setting_row(title: &str, sub: &str, control: gtk4::Widget) -> gtk4::Box {
+    let b = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
+    // Without this the rows ran together into a wall of text and the controls
+    // on the right were pushed off the edge of the window.
+    b.add_css_class("setting-row");
+    let text = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+    let t = gtk4::Label::new(Some(title));
+    t.add_css_class("choice-title");
+    t.set_xalign(0.0);
+    t.set_hexpand(true);
+    t.set_wrap(true);
+    text.append(&t);
+    let s = gtk4::Label::new(Some(sub));
+    s.add_css_class("subtitle");
+    s.set_xalign(0.0);
+    s.set_hexpand(true);
+    s.set_wrap(true);
+    text.append(&s);
+    text.set_hexpand(true);
+    b.append(&text);
+    b.append(&control);
+    b
+}
+
+// ---- input -----------------------------------------------------------------
+
+impl Ui {
+    fn wire_keys(self: &Rc<Self>) {
         let controller = gtk4::EventControllerKey::new();
         // Capture phase is required: in the bubble phase GtkTextView consumes
         // Ctrl+S as text handling, so Save never ran while the editor had
@@ -1594,94 +2349,273 @@ impl Ui {
         self.window.add_controller(controller.clone());
 
         controller.connect_key_pressed({
-            let ui = self.clone();
+            let ctx = self.ctx.clone();
             move |_, key, keycode, state| -> glib::Propagation {
-                keylog(&format!(
-                    "raw key={:?} code={keycode} state={:?}",
-                    key, state
-                ));
+                keylog(&format!("raw key={key:?} code={keycode} state={state:?}"));
+
                 // Recording a new binding takes priority over everything.
-                let recording = ui.app.try_borrow().ok().and_then(|a| a.recording);
+                let recording = ctx.app.try_borrow().ok().and_then(|a| a.recording);
                 if let Some(cmd) = recording {
                     if key == gdk::Key::Escape {
-                        if let Ok(mut a) = ui.app.try_borrow_mut() {
+                        if let Ok(mut a) = ctx.app.try_borrow_mut() {
                             a.recording = None;
                             a.recording_global = false;
                         }
-                        ui.clone().render_all();
+                        ctx.refresh();
                         return glib::Propagation::Stop;
                     }
                     if let Some(combo) = ui::combo_from(&key, keycode, &state) {
                         // The second global key is a config field, so it is
                         // recorded through a different action.
-                        let action = if ui.app.try_borrow().map(|a| a.recording_global).unwrap_or(false) {
+                        let global = ctx
+                            .app
+                            .try_borrow()
+                            .map(|a| a.recording_global)
+                            .unwrap_or(false);
+                        let action = if global {
                             Action::SetNotesHotkey(combo)
                         } else {
                             Action::SetBinding(cmd, combo)
                         };
-                        ui.clone().dispatch(action);
+                        ctx.act(action);
                         return glib::Propagation::Stop;
                     }
                     return glib::Propagation::Proceed;
                 }
 
                 // Hardware keycode, not the keysym: with a Hebrew layout GTK
-                // reports Ctrl+S as `hebrew_dalet`, so shortcuts taken from the
-                // keysym stop matching the moment you switch layouts.
-                let combo = ui::combo_from(&key, keycode, &state);
-                keylog(&format!("  combo={:?} action={:?}", combo, combo.as_deref().and_then(|c| action_for(&ui, c))));
-                if let Some(action) = combo.as_deref().and_then(|c| action_for(&ui, c)) {
-                    ui.clone().dispatch(action);
+                // reports Ctrl+S as `hebrew_dalet`, so shortcuts taken from
+                // the keysym stop matching the moment you switch layouts.
+                let combo = match ui::combo_from(&key, keycode, &state) {
+                    Some(c) => c,
+                    None => return glib::Propagation::Proceed,
+                };
+                let Some(ui) = ctx.ui() else {
+                    return glib::Propagation::Proceed;
+                };
+                // A bare key means a letter the user is typing whenever a text
+                // field has focus. Firing it there turned every "a" in a note
+                // into New Note.
+                let typing = ui.typing();
+                let action = {
+                    let a = ctx.state();
+                    action_for(&a, &combo, typing)
+                };
+                keylog(&format!("  combo={combo:?} action={action:?}"));
+                if let Some(action) = action {
+                    ctx.act(action);
                 }
                 glib::Propagation::Proceed
             }
         });
     }
 
-    fn wire_focus(self: Rc<Self>) {
+    fn wire_focus(self: &Rc<Self>) {
         let focus = gtk4::EventControllerFocus::new();
         self.window.add_controller(focus.clone());
         focus.connect_leave({
-            let ui = self.clone();
+            let ctx = self.ctx.clone();
             move |_| {
+                let ctx2 = ctx.clone();
                 // Give the click that caused the blur time to land, otherwise
                 // clicking a control closes the overlay before it is pressed.
-                let ui2 = ui.clone();
                 glib::timeout_add_local_once(Duration::from_millis(60), move || {
-                    // A rebuild briefly drops focus while we move it back.
-                    // Treating that as "the user left" closed the overlay the
-                    // instant a button was clicked.
-                    if *ui2.refocus.borrow() {
-                        *ui2.refocus.borrow_mut() = false;
+                    let Some(ui) = ctx2.ui() else { return };
+                    // A window that is still reacting is not one the user left.
+                    if ctx2.is_quiet() {
                         return;
                     }
-                    if let Ok(mut app) = ui2.app.try_borrow_mut() {
-                        if !app.visible {
-                            return;
-                        }
-                        app.on_focus_loss();
-                        drop(app);
-                        ui2.clone().render_all();
+                    if ui.refocus.replace(false) {
+                        return;
                     }
+                    if !ctx2.state().visible {
+                        return;
+                    }
+                    {
+                        let mut a = ctx2.app.borrow_mut();
+                        a.on_focus_loss();
+                    }
+                    ctx2.refresh();
                 });
             }
         });
     }
 
-    // ---- styling ----------------------------------------------------------------
+    /// True while keyboard focus is somewhere text goes: the editor, the
+    /// search box, a settings field.
+    fn typing(&self) -> bool {
+        gtk4::prelude::GtkWindowExt::focus(&self.window).is_some_and(|w| {
+                w.is::<gtk4::TextView>()
+                    || w.is::<gtk4::Text>()
+                    || w.dynamic_cast_ref::<gtk4::Editable>().is_some()
+            })
+    }
+}
 
+/// Which command (if any) a key combination means, mapped to what that means
+/// in the current view.
+///
+/// Kept free of widgets so it can be tested without a display.
+pub fn action_for(app: &App, combo: &str, typing: bool) -> Option<Action> {
+    if !combo.contains('+') && combo != "Escape" && typing {
+        return None;
+    }
+    let cmd = command_for_combo(&app.config.bindings, combo)?;
+    let has_selection = app.view == View::Library && !app.rows.is_empty();
+    Some(match cmd {
+        Command::Invoke | Command::ToggleOverlay => Action::Close,
+        Command::NewNote => Action::NewNote,
+        Command::OpenLibrary => match app.view {
+            View::Chooser => Action::ShowLibrary,
+            _ => Action::OpenLibrary,
+        },
+        Command::ShowLibrary => Action::ShowLibrary,
+        Command::Settings => Action::OpenSettings,
+        Command::Save => Action::Save { close: false },
+        Command::SaveClose => Action::Save { close: true },
+        Command::Back => Action::Back,
+        Command::FocusSearch => Action::FocusSearch,
+        Command::ToggleDirection => Action::SetDirection(app.ed_dir.other()),
+        Command::TogglePreviewLines => Action::SetPreviewLines(if app.config.preview_lines >= 8 {
+            1
+        } else {
+            app.config.preview_lines + 1
+        }),
+        Command::DeleteNote if has_selection => {
+            Action::ConfirmDelete(app.rows.get(app.selected)?.id.clone())
+        }
+        Command::MoveUp if has_selection => Action::MoveSelected(-1),
+        Command::MoveDown if has_selection => Action::MoveSelected(1),
+        _ => return None,
+    })
+}
+
+/// Which command, if any, a key combination names.
+///
+/// Split out from the action mapping so it can be tested against the user's
+/// real configuration without a display.
+pub fn command_for_combo(
+    bindings: &std::collections::BTreeMap<Command, String>,
+    combo: &str,
+) -> Option<Command> {
+    let norm = HotkeySpec::parse(combo).ok()?.normalised();
+    bindings.iter().find_map(|(cmd, binding)| {
+        let b = HotkeySpec::parse(binding).ok()?.normalised();
+        (b == norm).then_some(*cmd)
+    })
+}
+
+// ---- helpers ---------------------------------------------------------------
+
+/// The message of a caught panic, for the log.
+fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|s| s.to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "(no message)".to_string())
+}
+
+/// Set a label's text only when it differs, so an unchanged label does not
+/// queue a relayout twenty times a second.
+fn set_text(l: &gtk4::Label, s: &str) {
+    if l.text().as_str() != s {
+        l.set_text(s);
+    }
+}
+
+fn set_visible(w: &impl IsA<gtk4::Widget>, v: bool) {
+    if w.is_visible() != v {
+        w.set_visible(v);
+    }
+}
+
+fn set_class(w: &impl IsA<gtk4::Widget>, class: &str, on: bool) {
+    if w.has_css_class(class) != on {
+        if on {
+            w.add_css_class(class);
+        } else {
+            w.remove_css_class(class);
+        }
+    }
+}
+
+fn keycap(binding: &str) -> gtk4::Label {
+    let l = gtk4::Label::new(Some(&ui::pretty_key(binding)));
+    l.add_css_class("kbd");
+    // A label otherwise stretches to the full height of the box it is in, so
+    // every keycap grew into a tall empty pill.
+    l.set_valign(gtk4::Align::Center);
+    l
+}
+
+/// Pango paragraph direction on the whole widget.
+///
+/// GTK4 dropped `pango_attr_direction_new`; base direction is a property on
+/// the widget and its buffer, and it is what drives Pango's bidi reordering.
+/// This is exactly what egui had no equivalent of.
+fn set_direction(w: &impl IsA<gtk4::Widget>, dir: Direction) {
+    w.set_direction(match dir {
+        Direction::Ltr => gtk4::TextDirection::Ltr,
+        Direction::Rtl => gtk4::TextDirection::Rtl,
+    });
+}
+
+/// Append a line to the key log, if it is switched on.
+///
+/// The switch is a marker file rather than an environment variable: on Nix the
+/// process restarts itself with a rebuilt environment, and the variable was
+/// being dropped before it reached the stage that does the logging.
+fn keylog(line: &str) {
+    let Some(dir) = dirs::state_dir() else { return };
+    let dir = dir.join("batnotes");
+    if !dir.join("keylog").exists() {
+        return;
+    }
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("keylog.txt"))
+    {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+/// Relative time from the file's mtime. Notes are files, so that is the only
+/// timestamp there is — and it is the one the filesystem agrees on.
+fn pretty_ago(path: &std::path::Path) -> String {
+    let modified = std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+    let secs = modified.map(|d| d.as_secs()).unwrap_or(0);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(secs);
+    match now.saturating_sub(secs) {
+        0..=59 => "just now".to_string(),
+        60..=3599 => format!("{}m ago", (now - secs) / 60),
+        3600..=86399 => format!("{}h ago", (now - secs) / 3600),
+        _ => format!("{}d ago", (now - secs) / 86400),
+    }
+}
+
+// ---- styling ----------------------------------------------------------------
+
+impl Ui {
     /// The visual language. Sizes are quiet and surfaces are flat, but every
     /// interactive edge is rounded and every state change is animated: that
     /// is the difference between a dialog and something that floats.
     ///
     /// Every widget the app uses is named here. That is not decoration: on a
     /// dark desktop session GTK hands the app the dark variant of its theme,
-    /// and anything left unstyled comes back in the desktop's colours. The
-    /// notes list was unstyled, which is why it rendered near-black inside an
-    /// otherwise cream window.
+    /// and anything left unstyled comes back in the desktop's colours.
     fn css(&self) -> String {
-        let theme = self.app.borrow().config.theme;
-        let p = self.app.borrow().config.palette().clone();
+        let a = self.ctx.state();
+        let theme = a.config.theme;
+        let p = a.config.palette().clone();
         let c = |s: &str| config::parse_colour(s).map(|c| c.css()).unwrap_or_default();
         let wash = |s: &str, a: f64| {
             config::parse_colour(s)
@@ -1941,199 +2875,6 @@ switch slider {{ background: {raised}; }}
     }
 }
 
-// ---- helpers ---------------------------------------------------------------
-
-/// Centred label, left as a helper because every call site spelled out the same
-/// three lines.
-fn col_center(l: &gtk4::Label) {
-    l.set_xalign(0.5);
-    l.set_hexpand(true);
-}
-
-/// A row of options where the current one is visible alongside the others.
-///
-/// The previous control was a `Stack` holding only the selected child, so the
-/// only option on screen was the one already in effect — you could change the
-/// value but never see what the alternatives were.
-fn segmented(labels: &[&str], current: usize, pick: Rc<dyn Fn(usize)>) -> gtk4::Widget {
-    let wrap = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
-    wrap.add_css_class("segmented");
-    for (i, l) in labels.iter().enumerate() {
-        let t = gtk4::ToggleButton::with_label(l);
-        t.add_css_class("segment");
-        if i == current {
-            t.set_active(true);
-            t.add_css_class("on");
-        }
-        let p = pick.clone();
-        t.connect_clicked(move |_| p(i));
-        wrap.append(&t);
-    }
-    wrap.upcast::<gtk4::Widget>()
-}
-
-fn keycap(binding: &str) -> gtk4::Label {
-    let l = gtk4::Label::new(Some(&ui::pretty_key(binding)));
-    l.add_css_class("kbd");
-    // A label otherwise stretches to the full height of the box it is in, so
-    // every keycap grew into a tall empty pill.
-    l.set_valign(gtk4::Align::Center);
-    l
-}
-
-fn setting_row(title: &str, sub: &str, control: gtk4::Widget) -> gtk4::Box {
-    let b = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
-    // Without this the rows ran together into a wall of text and the controls
-    // on the right were pushed off the edge of the window.
-    b.add_css_class("setting-row");
-    let text = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
-    let t = gtk4::Label::new(Some(title));
-    t.add_css_class("choice-title");
-    t.set_xalign(0.0);
-    t.set_hexpand(true);
-    t.set_wrap(true);
-    text.append(&t);
-    let s = gtk4::Label::new(Some(sub));
-    s.add_css_class("subtitle");
-    s.set_xalign(0.0);
-    s.set_hexpand(true);
-    s.set_wrap(true);
-    text.append(&s);
-    text.set_hexpand(true);
-    b.append(&text);
-    b.append(&control);
-    b
-}
-
-/// Pango paragraph direction on the whole buffer. This is the piece egui could
-/// not do: it is what makes Hebrew right-aligned and correctly reordered.
-
-/// Set the base paragraph direction.
-///
-/// GTK4 dropped `pango_attr_direction_new`; base direction is a property on
-/// the buffer, and it is what drives Pango's bidi reordering. This is exactly
-/// what egui had no equivalent of.
-/// Set text direction on a widget that has the property.
-fn set_direction(w: &impl IsA<gtk4::Widget>, dir: Direction) {
-    w.set_direction(match dir {
-        Direction::Ltr => gtk4::TextDirection::Ltr,
-        Direction::Rtl => gtk4::TextDirection::Rtl,
-    });
-}
-
-/// Which command (if any) the released key combination means.
-/// Append a line to the key log, if it is switched on.
-///
-/// The switch is a marker file rather than an environment variable: on Nix
-/// the process restarts itself with a rebuilt environment, and the variable
-/// was being dropped before it reached the stage that does the logging.
-fn keylog(line: &str) {
-    let Some(dir) = dirs::state_dir() else { return };
-    let dir = dir.join("batnotes");
-    if !dir.join("keylog").exists() {
-        return;
-    }
-    use std::io::Write;
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(dir.join("keylog.txt"))
-    {
-        let _ = writeln!(f, "{line}");
-    }
-}
-
-/// Relative time from the file's mtime. Notes are files, so that is the only
-/// timestamp there is — and it is the one the filesystem agrees on.
-fn pretty_ago(path: &std::path::Path) -> String {
-    let modified = std::fs::metadata(path)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
-    let secs = modified.map(|d| d.as_secs()).unwrap_or(0);
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(secs);
-    match now.saturating_sub(secs) {
-        0..=59 => "just now".to_string(),
-        60..=3599 => format!("{}m ago", (now - secs) / 60),
-        3600..=86399 => format!("{}h ago", (now - secs) / 3600),
-        _ => format!("{}d ago", (now - secs) / 86400),
-    }
-}
-
-/// Which command, if any, a key combination names.
-///
-/// Split out from the action mapping so it can be tested against the user's
-/// real configuration without a display.
-pub fn command_for_combo(
-    bindings: &std::collections::BTreeMap<crate::config::Command, String>,
-    combo: &str,
-) -> Option<crate::config::Command> {
-    let norm = crate::hotkey::HotkeySpec::parse(combo).ok()?.normalised();
-    bindings.iter().find_map(|(cmd, binding)| {
-        let b = crate::hotkey::HotkeySpec::parse(binding).ok()?.normalised();
-        (b == norm).then_some(*cmd)
-    })
-}
-
-/// True while the keyboard focus is somewhere text goes: the editor, the
-/// search box, a settings field.
-fn typing(ui: &Ui) -> bool {
-    use gtk4::prelude::*;
-    gtk4::prelude::GtkWindowExt::focus(&ui.window).is_some_and(|w| {
-        w.is::<gtk4::TextView>() || w.is::<gtk4::Text>() || w.dynamic_cast_ref::<gtk4::Editable>().is_some()
-    })
-}
-
-fn action_for(ui: &Ui, combo: &str) -> Option<Action> {
-    // A binding with no modifier ("A", "B", "Slash", "Delete") is a letter
-    // the user is typing whenever a text field has focus. Firing it there
-    // turned every "a" typed into a note into New Note. Bare keys only act
-    // as commands outside text; Escape is the one exception.
-    if !combo.contains('+') && combo != "Escape" && typing(ui) {
-        return None;
-    }
-    let app = ui.app.borrow();
-    let cmd = command_for_combo(&app.config.bindings, combo)?;
-    let has_selection = app.view == View::Library && !app.rows.is_empty();
-    Some(match cmd {
-        Command::Invoke | Command::ToggleOverlay => Action::Close,
-        Command::NewNote => Action::NewNote,
-        Command::OpenLibrary => match app.view {
-            View::Chooser => Action::ShowLibrary,
-            _ => Action::OpenLibrary,
-        },
-        Command::ShowLibrary => Action::ShowLibrary,
-        Command::Settings => Action::OpenSettings,
-        Command::Save => Action::Save { close: false },
-        Command::SaveClose => Action::Save { close: true },
-        Command::Back => Action::Back,
-        // Used to map to `SetQuery(app.query.clone())`, which sets the query to
-        // the value it already has. The binding did nothing at all.
-        Command::FocusSearch => Action::FocusSearch,
-        Command::ToggleDirection => Action::SetDirection(app.ed_dir.other()),
-        Command::TogglePreviewLines => {
-            Action::SetPreviewLines(if app.config.preview_lines >= 8 {
-                1
-            } else {
-                app.config.preview_lines + 1
-            })
-        }
-        Command::DeleteNote if has_selection => {
-            Action::ConfirmDelete(app.rows.get(app.selected)?.id.clone())
-        }
-        // Reorder the note under the selection. This only moved the selection
-        // index before, so the arrows and their bindings did nothing to the
-        // order they claim to change.
-        Command::MoveUp if has_selection => Action::MoveSelected(-1),
-        Command::MoveDown if has_selection => Action::MoveSelected(1),
-        _ => return None,
-    })
-}
-
-use std::time::Duration;
 #[cfg(test)]
 mod key_tests {
     use super::command_for_combo;
