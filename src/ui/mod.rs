@@ -252,6 +252,8 @@ pub fn evdev_code_for(name: &str) -> Option<u32> {
         return Some(71 + i as u32);
     }
     Some(match name {
+        "F11" => 87,
+        "F12" => 88,
         "Escape" => 1,
         "Minus" => 12,
         "Equal" => 13,
@@ -314,23 +316,10 @@ pub fn key_name_from_keycode(code: u32) -> Option<&'static str> {
         57 => "Space",
         59..=68 => return Some(FUNCTION[(code - 59) as usize]),
         71..=74 => return Some(NUMPAD[(code - 71) as usize]),
-        75 => "Insert",
-        76 => "End",
-        77 => "Down",
-        78 => "PageDown",
-        79 => "Left",
-        82 => "Home",
-        83 => "Up",
-        84 => "PageUp",
-        85 => "Right",
-        87 => "Insert",
-        88 => "End",
-        89 => "Down",
-        90 => "PageDown",
-        91 => "Left",
-        92 => "Up",
-        93 => "PageUp",
-        94 => "Right",
+        // 75..=94 are the rest of the keypad and the ISO extras, not the
+        // navigation cluster; naming them Insert/End made F11 read as Insert.
+        87 => "F11",
+        88 => "F12",
         102 => "Home",
         103 => "Up",
         104 => "PageUp",
@@ -355,7 +344,7 @@ const LETTERS_DIGITS: [&str; 10] = ["1", "2", "3", "4", "5", "6", "7", "8", "9",
 const FUNCTION: [&str; 10] = [
     "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10",
 ];
-const NUMPAD: [&str; 4] = ["Numpad7", "Numpad8", "Numpad9", "NumpadAdd"];
+const NUMPAD: [&str; 4] = ["Numpad7", "Numpad8", "Numpad9", "NumpadSubtract"];
 
 /// Canonical key name for a keyval, in our binding syntax.
 pub fn key_name(key: &gtk4::gdk::Key) -> Option<String> {
@@ -500,6 +489,9 @@ mod tests {
     #[test]
     fn keycode_table_matches_the_evdev_layout() {
         assert_eq!(key_name_from_keycode(30), Some("A"));
+        assert_eq!(key_name_from_keycode(87), Some("F11"));
+        assert_eq!(key_name_from_keycode(110), Some("Insert"));
+        assert_eq!(evdev_code_for("F12"), Some(88));
         assert_eq!(key_name_from_keycode(31), Some("S"));
         assert_eq!(key_name_from_keycode(44), Some("Z"));
         assert_eq!(key_name_from_keycode(57), Some("Space"));
