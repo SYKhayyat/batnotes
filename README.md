@@ -13,6 +13,7 @@ Start `batnotes` once; it stays in the background. Then:
 | `Super+Shift+Space` (`Cmd+Shift+Space` on macOS) | show the overlay: `Alt+A` new note, `Alt+B` your notes |
 | `Alt+A` / `Alt+B` | new note / your notes, from the chooser |
 | `Ctrl+S` / `Ctrl+Enter` | save / save and close |
+| `Ctrl+E` | export a copy of the note to your downloads folder |
 | `Ctrl+R` | put the caret in the note's name field |
 | `Esc` | one step back; closes from the top |
 | `/` | search, from the list |

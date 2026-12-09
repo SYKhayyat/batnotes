@@ -362,6 +362,14 @@ disagreed, and the next session should not have to rediscover why.
 - **D18.** `assets/batnotes.svg` and `assets/batnotes.desktop` ship in the repo
   and `flake.nix` installs both; the runtime `.desktop` entry is now visible in
   menus (`NoDisplay=false`) and carries `Icon=batnotes`.
+- **D23.** Taken as the gate it says it is. The audit added `Export`
+  (`Ctrl+E`), which was the one editor action with a mouse but no key; focus is
+  now moved deliberately on every view change (the chooser's first row, the
+  settings tab that is showing, the caret in the editor, the list in the
+  library); and the delete confirmation takes the keyboard while it is up, so
+  Enter answers the question instead of opening the note behind it. Settings
+  controls are reached by ordinary Tab traversal — they are chores, not the
+  capture flow, and binding each switch would be noise.
 - **D20.** `src/ui/gtk.rs::window_tests` builds the window, ticks, types into
   the real `TextView`, saves, and dispatches every widget-bearing action. CI
   runs the suite under `xvfb-run --auto-servernum ... --test-threads=1`.

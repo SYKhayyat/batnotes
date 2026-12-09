@@ -395,7 +395,17 @@ impl Ui {
         self.paint();
         self.banners.sync(&self.ctx, error.as_deref(), warning.as_deref());
         self.prompt.sync(&self.ctx, prompt.as_deref());
-        self.confirm.sync(&self.ctx, confirm.as_deref());
+        if self.confirm.sync(&self.ctx, confirm.as_deref()) {
+            // The keyboard goes with the question and comes back to the list
+            // when it is answered.
+            self.refocus.set(true);
+            match confirm {
+                Some(_) => self.confirm.focus(),
+                None if view == View::Library => self.library.focus_list(),
+                None if view == View::Editor => self.editor.focus(),
+                None => {}
+            }
+        }
         self.sync_toast(toast.as_deref());
 
         self.chooser.sync(&self.ctx);
@@ -429,11 +439,22 @@ impl Ui {
         if std::env::var_os("BATNOTES_DEBUG_UI").is_some() {
             eprintln!("batnotes: view={view:?} stack={:?}", self.stack.visible_child_name());
         }
-        if view == View::Editor {
-            self.refocus.set(true);
-            self.editor.focus();
-        } else if view == View::Library {
-            self.library.focus_list();
+        // D23: focus lands somewhere usable on every view change, and never on
+        // nothing.
+        match view {
+            View::Editor => {
+                self.refocus.set(true);
+                self.editor.focus();
+            }
+            View::Library => self.library.focus_list(),
+            View::Chooser => {
+                self.refocus.set(true);
+                self.chooser.focus();
+            }
+            View::Settings => {
+                self.refocus.set(true);
+                self.settings.focus_tab();
+            }
         }
     }
 
@@ -788,6 +809,9 @@ impl PromptBar {
 struct Confirm {
     root: gtk4::Box,
     body: gtk4::Label,
+    /// The safe answer, and the thing that holds the keyboard while the
+    /// question is on screen. Enter used to reach the list behind it.
+    keep: gtk4::Button,
     shown: RefCell<Option<(String, String)>>,
 }
 
@@ -856,10 +880,16 @@ impl Confirm {
         layer.append(&panel);
         layer.append(&bottom_gap);
         layer.set_visible(false);
-        Confirm { root: layer, body, shown: RefCell::new(None) }
+        Confirm { root: layer, body, keep, shown: RefCell::new(None) }
     }
 
-    fn sync(&self, ctx: &Rc<Ctx>, id: Option<&str>) {
+    fn focus(&self) {
+        self.keep.grab_focus();
+    }
+
+    /// True when the question appeared or went away, so the caller knows to
+    /// move the keyboard with it.
+    fn sync(&self, ctx: &Rc<Ctx>, id: Option<&str>) -> bool {
         let some = id.map(|i| {
             let title = ctx
                 .state()
@@ -870,7 +900,7 @@ impl Confirm {
             (i.to_string(), title)
         });
         if *self.shown.borrow() == some {
-            return;
+            return false;
         }
         let visible = some.is_some();
         *self.shown.borrow_mut() = some.clone();
@@ -883,6 +913,7 @@ impl Confirm {
             );
         }
         set_visible(&self.root, visible);
+        true
     }
 }
 
@@ -904,6 +935,8 @@ fn page() -> gtk4::Box {
 /// the overlay is to get out of the way again.
 struct ChooserPage {
     root: gtk4::Box,
+    /// The first choice, so a view change can put the keyboard on it.
+    first: gtk4::Button,
     heading: gtk4::Label,
     detail: gtk4::Label,
     new_key: gtk4::Label,
@@ -992,6 +1025,7 @@ impl ChooserPage {
 
         ChooserPage {
             root: col,
+            first: new_row.clone(),
             heading,
             detail,
             new_key: new_chip,
@@ -999,6 +1033,12 @@ impl ChooserPage {
             close_key: close_key_label,
             signature: RefCell::new(String::new()),
         }
+    }
+
+    /// D23: a view change lands the keyboard somewhere usable, and the chooser
+    /// is no exception — otherwise Tab starts from wherever focus was left.
+    fn focus(&self) {
+        self.first.grab_focus();
     }
 
     fn sync(&self, ctx: &Rc<Ctx>) {
@@ -1107,7 +1147,7 @@ struct EditorPage {
     count: gtk4::Label,
     notes: KeyButton,
     dir: KeyButton,
-    export: gtk4::Button,
+    export: KeyButton,
     delete: KeyButton,
     save: KeyButton,
     last_dir: Cell<Option<Direction>>,
@@ -1225,21 +1265,21 @@ impl EditorPage {
 
         // Delete is here as well as on the row, so a note can be removed from
         // where it is being read.
-        let export = gtk4::Button::with_label("Export");
-        export.add_css_class("ghost");
-        export.set_tooltip_text(Some("Write a copy to your downloads folder"));
-        export.connect_clicked({
-            let ctx = ctx.clone();
-            move |_| {
-                // Bind the id before acting: a `Ref` held across the `if let`
-                // body would still be borrowed when `act` asks for it mutably.
-                let id = ctx.state().ed_id.clone();
-                if let Some(id) = id {
-                    ctx.act(Action::ExportNote(id));
-                }
+        // Every button in this footer carries its key; export was the one
+        // action in the editor that needed a mouse (D23).
+        let export = KeyButton::build(ctx, "Export", Command::Export, "ghost");
+        export
+            .button
+            .set_tooltip_text(Some("Write a copy to your downloads folder"));
+        export.on_click(ctx, |c| {
+            // Bind the id before acting: a `Ref` held across the `if let` body
+            // would still be borrowed when `act` asks for it mutably.
+            let id = c.state().ed_id.clone();
+            if let Some(id) = id {
+                c.act(Action::ExportNote(id));
             }
         });
-        foot.append(&export);
+        foot.append(&export.button);
 
         let delete = KeyButton::build(ctx, "Delete", Command::DeleteNote, "ghost");
         delete.on_click(ctx, |c| {
@@ -1299,11 +1339,12 @@ impl EditorPage {
             // The buttons carry the key for their own action, so a rebinding
             // has to reach them.
             let key_sig = format!(
-                "{}|{}|{}|{}|{}|{}|{}",
+                "{}|{}|{}|{}|{}|{}|{}|{}",
                 a.config.binding(Command::OpenLibrary),
                 a.config.binding(Command::ToggleDirection),
                 a.config.binding(Command::DeleteNote),
                 a.config.binding(Command::SaveClose),
+                a.config.binding(Command::Export),
                 a.config.binding(Command::Back),
                 a.config.binding(Command::Settings),
                 a.config.binding(Command::Rename),
@@ -1331,7 +1372,7 @@ impl EditorPage {
 
         if self.last_has_id.get() != Some(has_id) {
             self.last_has_id.set(Some(has_id));
-            set_visible(&self.export, has_id);
+            self.export.set_visible(has_id);
             self.delete.set_visible(has_id);
         }
 
@@ -1341,6 +1382,7 @@ impl EditorPage {
             self.chrome.sync(&a.config);
             self.notes.sync(&a.config);
             self.dir.sync(&a.config);
+            self.export.sync(&a.config);
             self.delete.sync(&a.config);
             self.save.sync(&a.config);
         }
@@ -2254,6 +2296,23 @@ impl SettingsPage {
         self.sync_storage(ctx);
     }
 
+    /// Put the keyboard on the tab that is showing, so Tab walks the page that
+    /// is actually on screen (D23).
+    fn focus_tab(&self) {
+        let i = self
+            .stack
+            .visible_child_name()
+            .and_then(|name| match name.as_str() {
+                "keys" => Some(1),
+                "storage" => Some(2),
+                _ => Some(0),
+            })
+            .unwrap_or(0);
+        if let Some(b) = self.tabs.get(i) {
+            b.grab_focus();
+        }
+    }
+
     fn sync_tabs(&self, ctx: &Rc<Ctx>) {
         let tab = ctx.state().settings_tab;
         for (i, b) in self.tabs.iter().enumerate() {
@@ -2621,6 +2680,9 @@ pub fn action_for(app: &App, combo: &str, typing: bool) -> Option<Action> {
         // reads as broken, so the view is part of the binding (D22).
         Command::Save if app.view == View::Editor => Action::Save { close: false },
         Command::SaveClose if app.view == View::Editor => Action::Save { close: true },
+        Command::Export if app.view == View::Editor => {
+            Action::ExportNote(app.ed_id.clone()?)
+        }
         Command::Rename if app.view == View::Editor => Action::Rename,
         Command::ToggleDirection if app.view == View::Editor => {
             Action::SetDirection(app.ed_dir.other())
