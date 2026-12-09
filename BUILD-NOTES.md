@@ -393,6 +393,11 @@ under `xvfb-run`. It skips when there is no display.
 --test perf -- --ignored --nocapture`. Its numbers live in
 `docs/PERFORMANCE.md`.
 
+`tests/gnome_shortcut.rs` is ignored too, and skips unless `gsettings` and the
+GNOME `media-keys` schema are installed. It writes through the real tool into a
+temporary `$HOME` with GLib's keyfile backend, so the GNOME shortcut path is
+checked without a GNOME desktop (see DECISIONS.md, D14).
+
 ## 9. Portability
 
 ### 9.0 Runtime requirement

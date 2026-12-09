@@ -247,6 +247,23 @@ Plasma. Kept, with two fixes:
   `io.github.sykhayyat.batnotes`: a non-Flatpak caller is identified to the
   portal by its desktop file, and a bare `batnotes` is the id GNOME 49/50 throw
   away. The old `batnotes.desktop` is removed when the new entry is written.
+- **Verified without a GNOME desktop.** `tests/gnome_shortcut.rs` drives the
+  writer against the real `gsettings` and GNOME's real `media-keys` schema,
+  inside a temporary `$HOME` using GLib's keyfile backend, so nothing on the
+  machine is touched:
+
+  ```sh
+  nix shell nixpkgs#glib nixpkgs#gnome-settings-daemon -c \
+    GSETTINGS_SCHEMA_DIR=$(nix eval --raw nixpkgs#gnome-settings-daemon.gsettings-schemas)/share/gsettings-schemas/gnome-settings-daemon-50.1/glib-2.0/schemas \
+    cargo test --test gnome_shortcut -- --ignored --nocapture
+  ```
+
+  It confirms the slot is registered, the entry is named, the command runs
+  `--show`, media-keys accepts `<Shift><Super>space` and hands it back, a
+  second press updates that slot instead of adding another, and the desktop
+  entry carries the reverse-DNS id with `NoDisplay=false`. What remains
+  unverified is only the last step a test cannot take: pressing the key on a
+  running GNOME session and watching the overlay appear.
 
 ### D15 — Where the three mechanisms are explained: Settings only
 X11 `XGrabKey`, the portal, and "bind `--show` yourself" all exist. The Keys tab
