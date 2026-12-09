@@ -12,6 +12,9 @@
 //! It writes into a temporary `$HOME` with GLib's keyfile backend, so it cannot
 //! touch the shortcuts of whoever runs it.
 
+// The GNOME writer only exists on Linux; nothing here applies elsewhere.
+#![cfg(target_os = "linux")]
+
 use std::process::Command;
 
 use batnotes::hotkey::{self, HotkeySpec};

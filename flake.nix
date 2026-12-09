@@ -27,7 +27,7 @@
         # can be found and launched without knowing the command.
         postInstall = ''
           install -Dm644 assets/batnotes.svg $out/share/icons/hicolor/scalable/apps/batnotes.svg
-          install -Dm644 assets/batnotes.desktop $out/share/applications/batnotes.desktop
+          install -Dm644 assets/io.github.sykhayyat.batnotes.desktop $out/share/applications/io.github.sykhayyat.batnotes.desktop
         '';
         meta = {
           mainProgram = "batnotes";

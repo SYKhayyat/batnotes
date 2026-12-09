@@ -945,6 +945,11 @@ fn install_kde_shortcut(spec: &HotkeySpec) -> Result<()> {
     let path = dirs::config_dir()
         .ok_or_else(|| anyhow!("no XDG config dir"))?
         .join("kglobalshortcutsrc");
+    // A fresh account has no ~/.config yet, and the write would fail where the
+    // user most needs it to work.
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
     let existing = std::fs::read_to_string(&path).unwrap_or_default();
     let exe = std::env::current_exe()?;
     let capture = format!("{} --show", exe.display());
