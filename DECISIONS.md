@@ -195,6 +195,24 @@ Settings → "Use the XDG GlobalShortcuts portal", press the key, and watch
 `journalctl -u xdg-desktop-portal-kde` for a crash. Until that passes, the
 setting's tooltip keeps saying it may be unstable.
 
+**Amendment (research, not the VM).** A VM was not available, so the reason the
+setting is off by default was checked against upstream instead:
+
+- `kde#498575` — the portal's `BindShortcuts` returned a trigger it had not
+  bound, and mishandled re-binding — is **RESOLVED FIXED, landed in Plasma 6.4**
+  (KDE bug, comment 5, Oct 2025; the portal workflow was reworked in
+  `xdg-desktop-portal-kde` commit `2fd2d093`). The machine this was built on
+  runs Plasma 6.6.6, so the crash this setting exists to avoid belongs to
+  versions no longer shipped.
+- That changes nothing about the ruling: the mode stays **opt-in**, because it
+  is the only route to a global key on a native Wayland session and it costs a
+  desktop-owned dialog to set up.
+- What is still unverified is the last step — a real key press delivered to the
+  app under a real compositor. That needs a session someone is sitting in front
+  of, and the portal shows its own confirmation dialog, so it is not something
+  to trigger from here. The setting's tooltip keeps its warning until that
+  key press happens.
+
 ### D14 — The KDE shortcut writer: kept, and the button made honest
 `hotkey.rs:762–873` (~145 lines) appends a `[services]` block to
 `kglobalshortcutsrc`, which is the one way a global key survives on Wayland under
@@ -206,6 +224,29 @@ Plasma. Kept, with two fixes:
   `GlobalShortcuts` through the portal (with a `BindShortcuts` bug fixed in 49),
   and `org.gnome.settings-daemon.plugins.media-keys` custom keybindings are the
   other candidate. Unverified — confirm in the same VM session as D13.
+
+**Amendment (research done, GNOME writer built).**
+
+- The portal is not the GNOME answer yet. GNOME 48 shipped the backend with
+  `BindShortcuts` broken ("Method BindShortcuts is not implemented on interface
+  org.gnome.Settings.GlobalShortcutsProvider", ashpd#302); 49 and 50 reject
+  every bind request from a host app whose id is not reverse-DNS, with response
+  code 2, and the relaxation only ships in 51 (`gnome-control-center` 64e47fdc;
+  xdg-desktop-portal-gnome issue #183/#191 and the Hex#579 report). GNOME 49.0
+  also binds successfully and then delivers nothing.
+- So the GNOME route is `org.gnome.settings-daemon.plugins.media-keys`: a
+  custom keybinding, set through `gsettings`, which does not go through the
+  portal at all and has worked for years.
+- Implemented: `hotkey::desktop_shortcuts()` reports `Kde`, `Gnome` or `None`;
+  `install_desktop_shortcut` writes the `[services]` block on Plasma and a
+  `media-keys` custom keybinding on GNOME (reusing its own slot on a second
+  press, and reading the binding back because media-keys silently ignores an
+  accelerator it cannot parse). The button is only offered where one of the two
+  can work, and says which one it is using.
+- The desktop entry and the process's program name are now
+  `io.github.sykhayyat.batnotes`: a non-Flatpak caller is identified to the
+  portal by its desktop file, and a bare `batnotes` is the id GNOME 49/50 throw
+  away. The old `batnotes.desktop` is removed when the new entry is written.
 
 ### D15 — Where the three mechanisms are explained: Settings only
 X11 `XGrabKey`, the portal, and "bind `--show` yourself" all exist. The Keys tab

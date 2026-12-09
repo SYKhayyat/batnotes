@@ -125,6 +125,44 @@ impl HotkeySpec {
         s
     }
 
+    /// The accelerator string GNOME's media-keys takes.
+    ///
+    /// This is GTK's spelling, which is close to but not the same as ours:
+    /// `Enter` is `Return`, and the single-character keys are lowercase.
+    pub fn to_gnome_accelerator(&self) -> String {
+        let mut s = String::new();
+        if self.mods.ctrl {
+            s.push_str("<Control>");
+        }
+        if self.mods.alt {
+            s.push_str("<Alt>");
+        }
+        if self.mods.shift {
+            s.push_str("<Shift>");
+        }
+        if self.mods.super_ {
+            s.push_str("<Super>");
+        }
+        s.push_str(match self.key.as_str() {
+            "Enter" => "Return",
+            "Backspace" => "BackSpace",
+            "Space" => "space",
+            "Comma" => "comma",
+            "Period" => "period",
+            "Slash" => "slash",
+            "Backslash" => "backslash",
+            "Semicolon" => "semicolon",
+            "Apostrophe" => "apostrophe",
+            "BracketLeft" => "bracketleft",
+            "BracketRight" => "bracketright",
+            "Minus" => "minus",
+            "Equal" => "equal",
+            "Grave" => "grave",
+            other => other,
+        });
+        s
+    }
+
     /// The accelerator string KDE's KGlobalAccel writes into
     /// `kglobalshortcutsrc`.
     pub fn to_kde_accelerator(&self) -> String {
@@ -741,7 +779,16 @@ fn to_x11_code(key: &str) -> Option<global_hotkey::hotkey::Code> {
 
 // ---- desktop shortcut -----------------------------------------------------
 
-pub const DESKTOP_FILE: &str = "batnotes.desktop";
+/// The desktop entry's id, and the name the portal knows this app by.
+///
+/// It is reverse-DNS because GNOME 49 and 50 `BindShortcuts` rejects an app id
+/// that is not: a bare `batnotes` is discarded as invalid and every bind comes
+/// back with response code 2 (D14, research). Plama does not care either way.
+pub const DESKTOP_FILE: &str = "io.github.sykhayyat.batnotes.desktop";
+
+/// The entry older builds wrote. Removed when the new one is written, so the
+/// menu does not end up with two Batnotes.
+const LEGACY_DESKTOP_FILE: &str = "batnotes.desktop";
 
 /// Has the shortcut daemon actually registered our component? This is the
 /// difference between "the file is written" and "the key works".
@@ -765,16 +812,83 @@ fn kde_component_registered() -> bool {
     r.is_ok()
 }
 
-/// Is this a desktop whose shortcuts actually come from `kglobalshortcutsrc`?
-///
-/// Writing the file anywhere else produces a shortcut that looks installed and
-/// never fires, so the button that writes it is only offered here (D14).
+/// Which desktop-owned shortcut mechanism this session has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DesktopShortcuts {
+    /// `kglobalshortcutsrc`, read by KGlobalAccel.
+    Kde,
+    /// GNOME's `media-keys` custom keybindings, set through `gsettings`.
+    Gnome,
+    /// Neither: the user binds `batnotes --show` themselves.
+    None,
+}
+
+impl DesktopShortcuts {
+    pub fn label(self) -> &'static str {
+        match self {
+            DesktopShortcuts::Kde => "KDE shortcut file",
+            DesktopShortcuts::Gnome => "GNOME custom shortcut",
+            DesktopShortcuts::None => "none",
+        }
+    }
+
+    pub fn can_write(self) -> bool {
+        self != DesktopShortcuts::None
+    }
+}
+
 #[cfg(target_os = "linux")]
-pub fn writes_kde_shortcuts() -> bool {
-    let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+fn desktop_from_env() -> String {
+    std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default()
+}
+
+#[cfg(target_os = "linux")]
+fn is_kde(desktop: &str) -> bool {
     desktop
         .split(':')
         .any(|d| d.eq_ignore_ascii_case("KDE") || d.eq_ignore_ascii_case("plasma"))
+}
+
+/// GNOME and the desktops that are GNOME underneath. They all read the same
+/// `media-keys` schema.
+#[cfg(target_os = "linux")]
+fn is_gnome(desktop: &str) -> bool {
+    desktop.split(':').any(|d| {
+        d.eq_ignore_ascii_case("GNOME")
+            || d.eq_ignore_ascii_case("ubuntu")
+            || d.eq_ignore_ascii_case("pop")
+            || d.eq_ignore_ascii_case("unity")
+    })
+}
+
+/// Writing a shortcut file on a desktop that does not read it produces a
+/// shortcut that looks installed and never fires, so the button that writes
+/// one is only offered where it can work (D14).
+#[cfg(target_os = "linux")]
+pub fn desktop_shortcuts() -> DesktopShortcuts {
+    let desktop = desktop_from_env();
+    if is_kde(&desktop) {
+        return DesktopShortcuts::Kde;
+    }
+    if is_gnome(&desktop) {
+        // `gsettings` is how the key gets set; without it the desktop cannot be
+        // told, and saying "GNOME" would be a promise the code cannot keep.
+        return match std::process::Command::new("gsettings")
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+        {
+            Ok(s) if s.success() => DesktopShortcuts::Gnome,
+            _ => DesktopShortcuts::None,
+        };
+    }
+    DesktopShortcuts::None
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn desktop_shortcuts() -> DesktopShortcuts {
+    DesktopShortcuts::None
 }
 const KDESKTOP_NAMESPACE: &str = "b4a7notes";
 const KDESKTOP_UUID: &str = "b4a7notes000000000000000000000001";
@@ -795,6 +909,11 @@ pub fn install_desktop_shortcut(spec: &HotkeySpec) -> Result<()> {
         .ok_or_else(|| anyhow!("no XDG data dir"))?
         .join("applications");
     std::fs::create_dir_all(&apps)?;
+    // The old id is gone from the menu the moment the new one appears.
+    let legacy = apps.join(LEGACY_DESKTOP_FILE);
+    if legacy.exists() {
+        let _ = std::fs::remove_file(legacy);
+    }
     std::fs::write(
         apps.join(DESKTOP_FILE),
         format!(
@@ -802,7 +921,13 @@ pub fn install_desktop_shortcut(spec: &HotkeySpec) -> Result<()> {
         ),
     )?;
 
-    install_kde_shortcut(spec)
+    match desktop_shortcuts() {
+        DesktopShortcuts::Kde => install_kde_shortcut(spec),
+        DesktopShortcuts::Gnome => install_gnome_shortcut(spec),
+        DesktopShortcuts::None => Err(anyhow!(
+            "this desktop does not take a shortcut from an app; bind `batnotes --show` in your keyboard settings"
+        )),
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -817,11 +942,6 @@ pub fn install_desktop_shortcut(_spec: &HotkeySpec) -> Result<()> {
 
 #[cfg(target_os = "linux")]
 fn install_kde_shortcut(spec: &HotkeySpec) -> Result<()> {
-    if !writes_kde_shortcuts() {
-        return Err(anyhow!(
-            "this desktop does not read kglobalshortcutsrc; bind `batnotes --show` in your keyboard settings"
-        ));
-    }
     let path = dirs::config_dir()
         .ok_or_else(|| anyhow!("no XDG config dir"))?
         .join("kglobalshortcutsrc");
@@ -838,7 +958,9 @@ fn install_kde_shortcut(spec: &HotkeySpec) -> Result<()> {
             // Match on the namespace, not one UUID: a newer binary adds
             // components, and an old one must not leave them behind to
             // shadow the new bindings.
-            skipping = line.contains(DESKTOP_FILE) || line.contains(KDESKTOP_NAMESPACE);
+            skipping = line.contains(DESKTOP_FILE)
+                || line.contains(LEGACY_DESKTOP_FILE)
+                || line.contains(KDESKTOP_NAMESPACE);
         }
         if !skipping {
             out.push(line.to_string());
@@ -858,6 +980,123 @@ fn install_kde_shortcut(spec: &HotkeySpec) -> Result<()> {
     out.push(String::new());
 
     std::fs::write(&path, out.join("\n"))?;
+    Ok(())
+}
+
+// ---- GNOME custom shortcuts ----------------------------------------------
+
+const GNOME_KEYS_SCHEMA: &str = "org.gnome.settings-daemon.plugins.media-keys";
+const GNOME_SLOT_SCHEMA: &str =
+    "org.gnome.settings-daemon.plugins.media-keys.custom-keybinding";
+const GNOME_SLOT_ROOT: &str = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/";
+/// The name the shortcut shows as in GNOME's keyboard settings.
+const GNOME_NAME: &str = "Batnotes";
+
+/// Run `gsettings` and hand back its stdout.
+fn gsettings(args: &[&str]) -> Result<String> {
+    let out = std::process::Command::new("gsettings")
+        .args(args)
+        .output()
+        .map_err(|e| anyhow!("gsettings is not available: {e}"))?;
+    if !out.status.success() {
+        return Err(anyhow!(
+            "gsettings {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// Read `custom-keybindings`, which is a GVariant array of schema paths:
+/// `@as []` when there are none, `['/…/custom0/', '/…/custom1/']` otherwise.
+fn gnome_custom_paths(get_output: &str) -> Vec<String> {
+    let text = get_output.trim();
+    let start = match text.find('[') {
+        Some(i) => i,
+        None => return Vec::new(),
+    };
+    let end = text.rfind(']').unwrap_or(text.len());
+    text[start + 1..end]
+        .split(',')
+        .map(|piece| piece.trim().trim_matches(|c| c == '\'' || c == '"'))
+        .filter(|piece| !piece.is_empty())
+        .map(|piece| piece.to_string())
+        .collect()
+}
+
+/// The GVariant text `gsettings set` expects for that array.
+fn gnome_paths_value(paths: &[String]) -> String {
+    let list: Vec<String> = paths.iter().map(|p| format!("'{p}'")).collect();
+    format!("[{}]", list.join(", "))
+}
+
+/// A slot nobody is using: `customN` for the smallest free N.
+fn gnome_free_slot(paths: &[String]) -> String {
+    for n in 0u32.. {
+        let candidate = format!("{GNOME_SLOT_ROOT}custom{n}/");
+        if !paths.contains(&candidate) {
+            return candidate;
+        }
+    }
+    unreachable!("the loop only ends when it finds a free slot")
+}
+
+/// Give GNOME the shortcut as a custom keybinding.
+///
+/// This is the mechanism that works on GNOME today: the GlobalShortcuts portal
+/// shipped in GNOME 48 with `BindShortcuts` broken, and 49/50 were still
+/// rejecting the app ids of non-Flatpak applications (D14 research). A
+/// `media-keys` custom keybinding has existed for years and does not go through
+/// the portal at all.
+#[cfg(target_os = "linux")]
+fn install_gnome_shortcut(spec: &HotkeySpec) -> Result<()> {
+    let exe = std::env::current_exe()?;
+    let command = format!("{} --show", exe.display());
+
+    let existing = gsettings(&["get", GNOME_KEYS_SCHEMA, "custom-keybindings"])?;
+    let mut paths = gnome_custom_paths(&existing);
+
+    // Reuse the slot an earlier run created, so pressing the button twice
+    // updates one shortcut instead of leaving two behind.
+    let ours = paths.iter().find(|path| {
+        gsettings(&[
+            "get",
+            &format!("{GNOME_SLOT_SCHEMA}:{path}"),
+            "name",
+        ])
+        .map(|name| name.trim_matches('\'').trim_matches('"') == GNOME_NAME)
+        .unwrap_or(false)
+    }).cloned();
+
+    let path = match ours {
+        Some(path) => path,
+        None => {
+            let path = gnome_free_slot(&paths);
+            paths.push(path.clone());
+            gsettings(&[
+                "set",
+                GNOME_KEYS_SCHEMA,
+                "custom-keybindings",
+                &gnome_paths_value(&paths),
+            ])?;
+            path
+        }
+    };
+
+    let schema = format!("{GNOME_SLOT_SCHEMA}:{path}");
+    gsettings(&["set", &schema, "name", GNOME_NAME])?;
+    gsettings(&["set", &schema, "command", &command])?;
+    let binding = spec.to_gnome_accelerator();
+    gsettings(&["set", &schema, "binding", &binding])?;
+    // media-keys silently ignores an accelerator it cannot parse, so the only
+    // way to know the key was taken is to ask for it back.
+    let applied = gsettings(&["get", &schema, "binding"])?;
+    if applied.trim_matches('\'').trim_matches('"') != binding {
+        return Err(anyhow!(
+            "GNOME kept {applied} instead of {binding}: set the shortcut by hand in Settings → Keyboard → Custom Shortcuts"
+        ));
+    }
     Ok(())
 }
 
@@ -1048,6 +1287,58 @@ mod tests {
         for (cmd, b) in crate::config::default_bindings() {
             assert!(HotkeySpec::parse(&b).is_ok(), "{cmd:?} = {b:?} does not parse");
         }
+    }
+
+    #[test]
+    fn gnome_paths_parse_the_way_gsettings_prints_them() {
+        // What `gsettings get … custom-keybindings` returns with none set.
+        assert!(gnome_custom_paths("@as []").is_empty());
+        assert!(gnome_custom_paths("[]").is_empty());
+        assert!(gnome_custom_paths("").is_empty());
+        let paths = gnome_custom_paths(
+            "['/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/custom0/', '/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/custom2/']",
+        );
+        assert_eq!(
+            paths,
+            vec![
+                "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/custom0/".to_string(),
+                "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/custom2/".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn gnome_slots_avoid_the_ones_in_use() {
+        let root = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/";
+        assert_eq!(gnome_free_slot(&[]), format!("{root}custom0/"));
+        // custom0 and custom1 taken: the next free number is used, not the
+        // highest plus one, so a deleted shortcut's slot comes back.
+        assert_eq!(
+            gnome_free_slot(&[format!("{root}custom0/"), format!("{root}custom1/"), format!("{root}custom3/")]),
+            format!("{root}custom2/")
+        );
+    }
+
+    #[test]
+    fn the_array_we_write_reads_back_as_the_same_list() {
+        let root = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/";
+        let paths = vec![format!("{root}custom0/"), format!("{root}custom1/")];
+        assert_eq!(gnome_custom_paths(&gnome_paths_value(&paths)), paths);
+    }
+
+    #[test]
+    fn gnome_accelerators_use_gtk_spellings() {
+        let accel = |s: &str| HotkeySpec::parse(s).unwrap().to_gnome_accelerator();
+        // GTK accepts the modifiers in any order; ours are written in the
+        // order the config spells them.
+        assert_eq!(accel("Meta+Shift+Space"), "<Shift><Super>space");
+        assert_eq!(accel("Shift+Meta+Space"), "<Shift><Super>space");
+        assert_eq!(accel("Ctrl+Enter"), "<Control>Return");
+        assert_eq!(accel("Alt+Up"), "<Alt>Up");
+        assert_eq!(accel("Ctrl+Comma"), "<Control>comma");
+        assert_eq!(accel("Alt+BracketRight"), "<Alt>bracketright");
+        // A letter key is the letter.
+        assert_eq!(accel("Alt+A"), "<Alt>A");
     }
 
     #[test]

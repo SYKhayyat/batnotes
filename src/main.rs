@@ -17,6 +17,12 @@ thread_local! {
 fn main() -> Result<()> {
     platform::install_panic_log();
 
+    // The XDG portals identify a host application by a reverse-DNS id, and
+    // GNOME 49/50 discard any bind request from one that is not. Setting the
+    // program name here is what makes the portal see
+    // `io.github.sykhayyat.batnotes` rather than a bare `batnotes`.
+    glib::set_prgname(Some("io.github.sykhayyat.batnotes"));
+
     // Single instance. A second `batnotes --show` — which is what the desktop
     // shortcut launches — hands the request to the running daemon and exits.
     let listener = hotkey::serve_single_instance()?;

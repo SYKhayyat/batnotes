@@ -2343,14 +2343,24 @@ impl SettingsPage {
         set_visible(&self.hotkey_warn, !ok);
         // D14: the button is only offered on a desktop that reads what it
         // writes. Everywhere else the help line says what to do instead.
-        let can_write = crate::hotkey::writes_kde_shortcuts();
-        set_visible(&self.apply, !ok && can_write);
+        let mechanism = crate::hotkey::desktop_shortcuts();
+        self.apply.set_label(match mechanism {
+            crate::hotkey::DesktopShortcuts::Gnome => "Add as a GNOME shortcut",
+            _ => "Apply desktop shortcut",
+        });
+        set_visible(&self.apply, !ok && mechanism.can_write());
         set_text(
             &self.hotkey_help,
-            if can_write {
-                "This desktop takes its global shortcuts from kglobalshortcutsrc, which is what the button above writes."
-            } else {
-                "This desktop does not read kglobalshortcutsrc. Bind `batnotes --show` in your own keyboard settings \u{2014} it signals the running copy over a socket and exits."
+            match mechanism {
+                crate::hotkey::DesktopShortcuts::Kde => {
+                    "This desktop takes its global shortcuts from kglobalshortcutsrc, which is what the button above writes."
+                }
+                crate::hotkey::DesktopShortcuts::Gnome => {
+                    "This desktop takes its global shortcuts from Settings \u{2192} Keyboard \u{2192} Custom Shortcuts, which the button above writes through gsettings."
+                }
+                crate::hotkey::DesktopShortcuts::None => {
+                    "This desktop does not take a shortcut from an app. Bind `batnotes --show` in your own keyboard settings \u{2014} it signals the running copy over a socket and exits."
+                }
             },
         );
         set_text(&self.hotkey_state, &format!("{backend} \u{2014} {detail}"));

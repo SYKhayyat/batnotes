@@ -110,6 +110,26 @@ daemon having read it, so the app queries
 Until then the app is still reachable with `batnotes --show`, which signals the
 running instance over a Unix socket in `$XDG_RUNTIME_DIR` and exits.
 
+### 2.4 GNOME takes a different one
+
+`hotkey::desktop_shortcuts()` reports which of the two the session can accept,
+and the Settings button is only offered when one can:
+
+* **Plasma** — the `[services]` block above. Key owned by KGlobalAccel.
+* **GNOME** (and ubuntu/pop/unity) — a `media-keys` custom keybinding, written
+  with `gsettings`. It reuses the slot a previous press created, and reads the
+  binding back afterwards, because media-keys silently ignores an accelerator
+  it cannot parse and a button that reports success must not be guessing.
+* **Anything else** — nothing is written, and the Keys tab says to bind
+  `batnotes --show` in the desktop's own keyboard settings.
+
+The portal is not the GNOME answer yet: GNOME 48 shipped it with
+`BindShortcuts` unimplemented, and 49/50 discard bind requests from a host app
+whose id is not reverse-DNS (response code 2), which is why the desktop entry
+and the process program name are `io.github.sykhayyat.batnotes`. That id costs
+nothing on Plasma and is the difference between GNOME answering or not on the
+versions that are still common.
+
 ## 3. Notes are `.txt` plus a `.dir` sidecar
 
 SRS §6 assumed ordering lives outside the files, which holds, but it did not

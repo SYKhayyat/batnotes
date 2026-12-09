@@ -180,7 +180,7 @@ impl App {
             .filter(|n| {
                 n.path
                     .parent()
-                    .map(|p| shown.iter().any(|s| *s == p))
+                    .map(|p| shown.contains(&p))
                     .unwrap_or(false)
             })
             .collect();
